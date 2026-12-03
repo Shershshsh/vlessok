@@ -12,7 +12,7 @@ VPN-клиент для Windows x64 на базе Tauri. Поддерживае�
 
 ## Профили и маршрутизация
 
-| Профиль VLESS | v1.2.0 | Рабочая версия 1.2.1 |
+| Профиль VLESS | v1.2.0 | v1.2.1–1.2.2 |
 | --- | --- | --- |
 | XHTTP / SplitHTTP | Xray через sing-box | Xray через sing-box |
 | Reality с TCP/RAW, gRPC или без `type` | sing-box | Xray через sing-box |

@@ -1,6 +1,16 @@
 name: Windows build
 
 on:
+  push:
+    branches:
+      - main
+      - 'codex/**'
+    paths:
+      - '.github/workflows/windows.yml'
+      - 'package*.json'
+      - 'scripts/check-release.ps1'
+      - 'src/**'
+      - 'src-tauri/**'
   pull_request:
   workflow_dispatch:
 
@@ -23,8 +33,12 @@ jobs:
           rustup override set 1.95.0
           npm ci
       - name: Verify release resources and versions
+        id: release
         shell: pwsh
-        run: ./scripts/check-release.ps1 -Download -Manifest release-manifest.json
+        run: |
+          ./scripts/check-release.ps1 -Download -Manifest release-manifest.json
+          $version = (Get-Content -Raw release-manifest.json | ConvertFrom-Json).app_version
+          "version=$version" >> $env:GITHUB_OUTPUT
       - name: Run tests
         shell: pwsh
         run: |
@@ -42,7 +56,7 @@ jobs:
           }
       - uses: actions/upload-artifact@v4
         with:
-          name: vlessok-windows-x64
+          name: vlessok-${{ steps.release.outputs.version }}-windows-x64
           path: |
             src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
             src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
