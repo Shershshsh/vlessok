@@ -1,74 +1,109 @@
-use std::collections::HashSet;
-use std::fs;
-use std::path::{Path, PathBuf};
-use serde_json::json;
-use log::{info, warn, error};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::Path;
+use std::time::Duration;
 
-const INSIDE_URL: &str = "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Russia/inside-raw.lst";
-const OUTSIDE_URL: &str = "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Russia/outside-raw.lst";
+const LISTS: [(&str, &str, &str); 2] = [
+    (
+        "inside.json",
+        "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Russia/inside-raw.lst",
+        include_str!("inside_base.lst"),
+    ),
+    (
+        "outside.json",
+        "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Russia/outside-raw.lst",
+        include_str!("outside_base.lst"),
+    ),
+];
 
-const INSIDE_BASE: &str = include_str!("inside_base.lst");
-const OUTSIDE_BASE: &str = include_str!("outside_base.lst");
+pub fn ensure_base(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Каталог Russia Pack: {e}"))?;
+    for (name, _, base) in LISTS {
+        let path = dir.join(name);
+        if !valid_file(&path) {
+            save(&path, base, "").map_err(|e| format!("Russia Pack {name}: {e}"))?;
+        }
+    }
+    Ok(())
+}
 
-pub fn ensure_russia_pack_files(app_data_dir: &Path) {
-    // Запускаем в отдельном потоке, чтобы не блокировать UI
-    let app_data_dir_clone = app_data_dir.to_path_buf();
+pub fn ensure_russia_pack_files(dir: &Path) {
+    let dir = dir.to_path_buf();
     std::thread::spawn(move || {
-        update_list(&app_data_dir_clone, "inside.json", INSIDE_URL, INSIDE_BASE);
-        update_list(&app_data_dir_clone, "outside.json", OUTSIDE_URL, OUTSIDE_BASE);
-        info!("Обновление Russia Pack списков завершено.");
+        for (name, url, base) in LISTS {
+            if let Err(error) = update_list(&dir.join(name), url, base) {
+                log::warn!("Russia Pack {name}: {error}");
+            }
+        }
     });
 }
 
-fn update_list(dir: &Path, filename: &str, url: &str, base_text: &str) {
-    let path = dir.join(filename);
-    info!("Скачиваем список {} с {}...", filename, url);
-    
-    let mut remote_text = String::new();
-    match ureq::get(url).timeout(std::time::Duration::from_secs(10)).call() {
-        Ok(response) => {
-            if let Ok(text) = response.into_string() {
-                remote_text = text;
-                info!("Успешно скачан список для: {}", filename);
-            }
-        }
-        Err(e) => {
-            warn!("Не удалось скачать {}: {}", filename, e);
-        }
+fn update_list(path: &Path, url: &str, base: &str) -> Result<(), String> {
+    let remote = ureq::get(url)
+        .timeout(Duration::from_secs(10))
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_string()
+        .map_err(|e| e.to_string())?;
+    let domains = domains(&remote)
+        .filter(|name| !name.ends_with(".ua"))
+        .collect::<Vec<_>>();
+    if domains.is_empty() || domains.iter().any(|name| !valid_domain(name)) {
+        return Err("Удалённый список пуст или содержит некорректный домен".into());
     }
-
-    if let Err(e) = save_merged_rule_set(base_text, &remote_text, &path) {
-        error!("Ошибка сохранения {}: {}", filename, e);
-    } else {
-        info!("Успешно обновлён: {}", filename);
-    }
+    save(path, base, &remote)
 }
 
-fn save_merged_rule_set(base_text: &str, remote_text: &str, path: &PathBuf) -> Result<(), String> {
-    let mut domains_set = HashSet::new();
+fn domains(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+}
 
-    for line in base_text.lines().chain(remote_text.lines()) {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with('#') {
-            if !trimmed.ends_with(".ua") {
-                domains_set.insert(trimmed.to_string());
-            }
-        }
+fn valid_domain(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        })
+}
+
+fn valid_file(path: &Path) -> bool {
+    let read = || -> Option<bool> {
+        let data = std::fs::read(path).ok()?;
+        let data: Value = serde_json::from_slice(&data).ok()?;
+        let rules = data["rules"].as_array()?;
+        let domains = rules.first()?["domain_suffix"].as_array()?;
+        Some(
+            data["version"] == 1
+                && rules.len() == 1
+                && !domains.is_empty()
+                && domains
+                    .iter()
+                    .all(|name| name.as_str().is_some_and(valid_domain)),
+        )
+    };
+    read().unwrap_or(false)
+}
+
+fn save(path: &Path, base: &str, remote: &str) -> Result<(), String> {
+    let names: BTreeSet<_> = domains(base)
+        .chain(domains(remote))
+        .filter(|domain| valid_domain(domain) && !domain.ends_with(".ua"))
+        .collect();
+    if names.is_empty() {
+        return Err("Локальный список пуст".into());
     }
-
-    let mut domains: Vec<String> = domains_set.into_iter().collect();
-    domains.sort(); // Сортируем для порядка
-
-    let rule_set = json!({
-        "version": 1,
-        "rules": [
-            {
-                "domain_suffix": domains
-            }
-        ]
-    });
-
-    let json_str = serde_json::to_string(&rule_set).map_err(|e| format!("json error: {}", e))?;
-    fs::write(path, json_str).map_err(|e| format!("io error: {}", e))?;
+    let rule_set = json!({"version": 1, "rules": [{"domain_suffix": names}]});
+    let mut file =
+        tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut file, &rule_set).map_err(|e| e.to_string())?;
+    file.flush().map_err(|e| e.to_string())?;
+    file.as_file().sync_all().map_err(|e| e.to_string())?;
+    file.persist(path).map_err(|e| e.to_string())?;
     Ok(())
 }

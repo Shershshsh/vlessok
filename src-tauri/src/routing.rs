@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -9,7 +10,7 @@ pub enum RoutingMode {
     Rule,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct RoutingRules {
     #[serde(default = "default_routing_mode")]
     pub routing_mode: RoutingMode,
@@ -49,7 +50,7 @@ impl RoutingRules {
         };
 
         match serde_json::from_str(&data) {
-            Ok(rules) => Ok(rules),
+            Ok(rules) => Self::validated(rules),
             Err(_) => {
                 // Если файл поврежден, бекапим его и возвращаем дефолтные правила
                 let bak_path = dir.join("routing.json.bak");
@@ -65,15 +66,16 @@ impl RoutingRules {
         }
 
         let path = dir.join("routing.json");
-        let tmp_path = dir.join("routing.json.tmp");
         let bak_path = dir.join("routing.json.bak");
 
         let json_str = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Ошибка сериализации правил: {}", e))?;
 
         // Пишем во временный файл
-        fs::write(&tmp_path, json_str)
-            .map_err(|e| format!("Ошибка записи временного файла: {}", e))?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir)
+            .map_err(|e| format!("Ошибка создания временного файла: {e}"))?;
+        temp.write_all(json_str.as_bytes()).and_then(|_| temp.as_file().sync_all())
+            .map_err(|e| format!("Ошибка записи временного файла: {e}"))?;
 
         // Если основной файл есть, делаем бекап
         if path.exists() {
@@ -81,7 +83,7 @@ impl RoutingRules {
         }
 
         // Атомарно заменяем основной файл временным
-        fs::rename(&tmp_path, &path)
+        temp.persist(&path)
             .map_err(|e| format!("Ошибка при переименовании файла: {}", e))?;
 
         Ok(())
@@ -106,15 +108,40 @@ impl RoutingRules {
 
     pub fn add_geo_rule(&mut self, input: &str) -> Result<String, String> {
         let rule = input.trim().to_lowercase();
-        if !rule.starts_with("geosite:") && !rule.starts_with("geoip:") 
-            && rule != "russia_pack" && rule != "telegram_combo" && rule != "discord_combo" {
-            return Err("Правило должно начинаться с 'geosite:' или 'geoip:' или быть известным пресетом".into());
-        }
+        crate::rule_sets::GeoList::from_rule(&rule)?;
         if self.geo_rules.contains(&rule) {
             return Err(format!("Правило '{}' уже в списке", rule));
         }
         self.geo_rules.push(rule.clone());
         Ok(rule)
+    }
+
+    pub fn validated(input: Self) -> Result<Self, String> {
+        let mut rules = Self {
+            routing_mode: input.routing_mode,
+            domains: Vec::new(),
+            geo_rules: Vec::new(),
+            processes: Vec::new(),
+        };
+        for domain in input.domains {
+            let domain = normalize_domain(&domain)?;
+            if !rules.domains.contains(&domain) {
+                rules.domains.push(domain);
+            }
+        }
+        for rule in input.geo_rules {
+            let rule = rule.trim().to_lowercase();
+            if !rules.geo_rules.contains(&rule) {
+                rules.add_geo_rule(&rule)?;
+            }
+        }
+        for process in input.processes {
+            let process = process.trim();
+            if !rules.processes.iter().any(|name| name.eq_ignore_ascii_case(process)) {
+                rules.add_process(process)?;
+            }
+        }
+        Ok(rules)
     }
 
     pub fn remove_geo_rule(&mut self, rule: &str) {

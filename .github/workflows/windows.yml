@@ -1,0 +1,50 @@
+name: Windows build
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install Rust and npm dependencies
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --target x86_64-pc-windows-msvc
+          rustup override set 1.95.0
+          npm ci
+      - name: Verify release resources and versions
+        shell: pwsh
+        run: ./scripts/check-release.ps1 -Download -Manifest release-manifest.json
+      - name: Run tests
+        shell: pwsh
+        run: |
+          node --check src/main.js
+          node --check src/connections.js
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
+      - name: Build Windows x64 installers
+        shell: pwsh
+        run: |
+          npm run tauri build -- --ci --target x86_64-pc-windows-msvc --bundles nsis,msi -- --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bundle = 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle'
+          if (!(Get-ChildItem "$bundle/nsis" -Filter '*.exe') -or !(Get-ChildItem "$bundle/msi" -Filter '*.msi')) {
+            throw 'Both an NSIS and an MSI package are required'
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vlessok-windows-x64
+          path: |
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+            release-manifest.json
+          if-no-files-found: error

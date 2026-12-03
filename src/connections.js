@@ -2,7 +2,9 @@
 // connections.js — Логика окна "Монитор соединений" v2.1
 // ============================================================
 
-let ws = null;
+const { invoke } = window.__TAURI__.core;
+const monitorStatus = document.getElementById('monitor-status');
+let sessionId = null;
 let currentConnections = [];
 // Состояния сортировки: 'desc', 'asc', 'none'
 let sortState = {
@@ -231,7 +233,12 @@ function renderList() {
       const processBox = document.createElement('div');
       processBox.className = 'conn-process';
       const netType = c.metadata?.network ? c.metadata.network.toUpperCase() : 'TCP';
-      processBox.innerHTML = `<span class="conn-network">[${netType}]</span> <span>${getProcessName(c.metadata?.processPath)}</span>`;
+      const network = document.createElement('span');
+      network.className = 'conn-network';
+      network.textContent = '[' + netType + ']';
+      const processName = document.createElement('span');
+      processName.textContent = getProcessName(c.metadata?.processPath);
+      processBox.append(network, ' ', processName);
       if (c.metadata?.processPath) {
           processBox.title = c.metadata.processPath;
       }
@@ -279,26 +286,23 @@ function renderList() {
   }
 }
 
-let pollingInterval = null;
-
 async function fetchConnections() {
   try {
-    const res = await fetch('http://127.0.0.1:9090/connections');
-    if (!res.ok) return;
-    const data = await res.json();
-    if (data && Array.isArray(data.connections)) {
-      currentConnections = data.connections;
-      renderList();
+    const snapshot = await invoke('session_connections');
+    if (sessionId !== snapshot.session_id) {
+      globalUniqueProcesses.clear();
+      sessionId = snapshot.session_id;
     }
-  } catch (err) {
-    // silently ignore fetch errors to avoid spamming console
+    currentConnections = snapshot.connections;
+    renderList();
+    monitorStatus.textContent = '';
+  } catch {
+    monitorStatus.textContent = sessionId === null
+      ? 'Монитор ждёт активную сессию.'
+      : 'Связь с контроллером потеряна. Показаны последние полученные данные.';
+  } finally {
+    setTimeout(fetchConnections, 1000);
   }
-}
-
-function startPolling() {
-  fetchConnections(); // fetch immediately
-  if (pollingInterval) clearInterval(pollingInterval);
-  pollingInterval = setInterval(fetchConnections, 1000); // 1 sec interval
 }
 
 // Слушатели фильтров
@@ -329,4 +333,4 @@ sortBtns.forEach(btn => {
 });
 
 // Запуск
-startPolling();
+fetchConnections();

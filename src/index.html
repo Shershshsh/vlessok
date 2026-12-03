@@ -160,15 +160,16 @@
       <div class="log-block">
         <div class="log-header">
           <span class="log-title">Журнал событий</span>
+          <button id="btn-export-diagnostics" class="btn-clear" type="button">Экспорт диагностики</button>
           <button id="btn-clear-log" class="btn-clear" type="button">Очистить</button>
         </div>
         <div id="log-output" class="log-output">
-          <div class="log-entry log-info">Приложение запущено. Вставьте VLESS-ссылку и нажмите «Подключить».</div>
+          <div class="log-entry log-info">Выберите профиль VLESS или Hysteria и нажмите «Подключить».</div>
         </div>
       </div>
 
       <div class="app-footer">
-        <p>Версия 1.2.0 <label style="margin-left: 10px; cursor: pointer; color: var(--text-muted);"><input type="checkbox" id="checkbox-debug" style="accent-color: var(--accent);"> Дебаг-логи</label></p>
+        <p>Версия 1.2.1 <label style="margin-left: 10px; cursor: pointer; color: var(--text-muted);"><input type="checkbox" id="checkbox-debug" style="accent-color: var(--accent);"> Дебаг-логи</label></p>
         <div class="footer-actions">
           <button id="btn-open-connections" class="btn-text" style="color: var(--accent);">📊 Монитор подключений</button>
           <span style="color: var(--border);">|</span>
@@ -237,6 +238,7 @@
             autocomplete="off"
           ></textarea>
         </div>
+        <p id="profile-error" class="log-error" role="alert"></p>
         <div class="modal-actions" style="margin-top: 20px;">
           <button id="btn-save-profile" class="btn btn-connect">Сохранить</button>
           <button id="btn-cancel-profile" class="btn-text">Отмена</button>

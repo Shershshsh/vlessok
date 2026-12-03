@@ -1,6 +1,6 @@
 [package]
 name = "vlessok"
-version = "1.2.0"
+version = "1.2.1"
 description = "Минималистичный VPN-клиент для VLESS+Reality+Vision"
 authors = ["shershshsh"]
 edition = "2021"
@@ -27,6 +27,7 @@ serde_json = "1"
 url = "2"
 # tempfile — создание временных файлов для конфига sing-box
 tempfile = "3"
+getrandom = "0.4"
 # log — стандартный интерфейс логирования для Rust
 log = "0.4"
 # env_logger — вывод логов в консоль (читает переменную RUST_LOG)

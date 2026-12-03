@@ -10,23 +10,6 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const dialog = window.__TAURI__.plugin?.dialog || window.__TAURI__.dialog;
 
-listen('singbox-error', (event) => {
-  let msg = event.payload || '';
-  // Убираем ANSI цветовые коды
-  msg = msg.replace(/\x1B\[[0-9;]*[mG]/g, '');
-  // Фильтруем некритичные ошибки (таймауты DNS, обычные обрывы отдельных соединений)
-  const ignored = ['dns: exchange failed', 'i/o timeout', 'wsarecv:', 'aborted by the software', 'connection attempt failed', 'forcibly closed', 'connection download closed', 'operation not permitted', 'bad question name: dns: bad rdata', 'no route to internet'];
-  if (ignored.some(err => msg.includes(err))) return;
-  
-  addLog(`❌ [SingBox]: ${msg}`, 'error');
-});
-
-listen('xray-error', (event) => {
-  let msg = (event.payload || '').replace(/\x1B\[[0-9;]*[mG]/g, '').trim();
-  if (!msg) return;
-  addLog(`❌ [Xray]: ${msg}`, 'error');
-});
-
 // ============================================================
 // Ссылки на DOM-элементы
 // ============================================================
@@ -81,8 +64,20 @@ let btnPickProcess;
 let listProcesses;
 let checkboxDebug;
 
-let statusPollTimer = null;
-let isReconnecting = false;
+let lastStatus = { revision: -1, phase: 'disconnected' };
+let activeUrl = null;
+const sessionStages = {
+  configuration: 'Подготовка конфигурации',
+  optional_rule_sets: 'Списки правил',
+  xray_socks: 'Запуск SOCKS Xray',
+  singbox_tun: 'Настройка TUN',
+  dns_apply: 'Применение настроек DNS',
+  dns_restore: 'Восстановление DNS',
+  dns_probe: 'Проверка DNS',
+  route_lost: 'Сетевой маршрут',
+  core_exit: 'Работа ядра',
+  cleanup: 'Очистка сессии'
+};
 
 // Глобальный стейт правил (синхронизируется с Rust)
 let currentRules = {
@@ -223,6 +218,7 @@ function openProfileModal(editId = null) {
     profileNameInput.value = '';
     profileUrlInput.value = '';
   }
+  getEl('profile-error').textContent = '';
   if (profileModal) profileModal.classList.remove('hidden');
 }
 
@@ -237,16 +233,25 @@ function isValidProxyUrl(url) {
   return u.startsWith('vless://') || u.startsWith('hysteria2://') || u.startsWith('hy2://') || u.startsWith('hysteria://');
 }
 
-function saveProfile() {
+async function saveProfile() {
   const name = profileNameInput.value.trim();
   const url = profileUrlInput.value.trim();
   if (!isValidProxyUrl(url)) {
-    addLog('❌ Ошибка: Поддерживаются vless://, hysteria2://, hy2:// и hysteria:// ссылки', 'error');
+    getEl('profile-error').textContent = 'Поддерживаются ссылки VLESS и Hysteria 1/2';
     return;
   }
-  
-  if (editingProfileId) {
-    const p = profiles.find(x => x.id === editingProfileId);
+  const editId = editingProfileId;
+  try {
+    await invoke('validate_profile', { url });
+  } catch (error) {
+    getEl('profile-error').textContent = String(error);
+    return;
+  }
+  if (profileModal.classList.contains('hidden') || editingProfileId !== editId ||
+      profileUrlInput.value.trim() !== url || profileNameInput.value.trim() !== name) return;
+
+  if (editId) {
+    const p = profiles.find(x => x.id === editId);
     if (p) {
       p.name = name || 'Без имени';
       p.url = url;
@@ -299,56 +304,64 @@ function addLog(message, type = 'info') {
   entry.className = `log-entry log-${type}`;
   entry.textContent = `[${time}] ${message}`;
   logOutput.appendChild(entry);
+  if (logOutput.childElementCount > 250) logOutput.firstElementChild.remove();
   logOutput.scrollTop = logOutput.scrollHeight;
 }
 
 // ============================================================
 // Статус подключения
 // ============================================================
-function setConnected() {
-  if (statusDot) statusDot.className = 'status-dot connected';
-  if (statusText) {
-    statusText.textContent = 'ПОДКЛЮЧЕНО';
-    statusText.style.color = 'var(--connected-color)';
+const sessionPresentation = {
+  disconnected: ['ОТКЛЮЧЕНО', 'disconnected', 'var(--disconnected-color)'],
+  starting: ['ПОДКЛЮЧЕНИЕ…', 'connecting', '#f39c12'],
+  ready: ['ПОДКЛЮЧЕНО', 'connected', 'var(--connected-color)'],
+  degraded: ['СОЕДИНЕНИЕ НЕСТАБИЛЬНО', 'connecting', '#f39c12'],
+  stopping: ['ОТКЛЮЧЕНИЕ…', 'connecting', '#f39c12'],
+  failed: ['СБОЙ СЕССИИ', 'disconnected', 'var(--disconnected-color)']
+};
+
+function renderSession(status) {
+  if (status.revision <= lastStatus.revision) return;
+  const previous = lastStatus;
+  lastStatus = status;
+  const { phase, stage, detail, session_id: sessionId } = status;
+  const [label, dot, color] = sessionPresentation[phase];
+  statusDot.className = 'status-dot ' + dot;
+  statusText.textContent = label;
+  statusText.style.color = color;
+  btnConnect.disabled = !['disconnected', 'failed'].includes(phase);
+  btnDisconnect.disabled = ['disconnected', 'stopping'].includes(phase);
+  profileSelect.disabled = ['starting', 'stopping'].includes(phase);
+  connectionInfo.classList.toggle('hidden', !['ready', 'degraded'].includes(phase));
+  if (detail) {
+    addLog((sessionStages[stage] || label) + ' · ' + detail, phase === 'failed' ? 'error' : 'warn');
+  } else if (phase === 'ready') {
+    addLog('Туннель готов. DNS через прокси отвечает.', 'success');
+  } else if (phase === 'starting' && previous.session_id !== sessionId) {
+    addLog('Начато подключение');
+  } else if (phase === 'disconnected' && previous.phase === 'stopping') {
+    addLog('Сессия закрыта', 'success');
   }
-  if (btnConnect) btnConnect.disabled = true;
-  if (btnDisconnect) btnDisconnect.disabled = false;
+  if (phase === 'ready' && activeUrl && (previous.session_id !== sessionId || previous.phase !== 'ready')) {
+    showConnectionInfo(activeUrl, sessionId);
+  }
 }
 
-function setDisconnected() {
-  if (statusDot) statusDot.className = 'status-dot disconnected';
-  if (statusText) {
-    statusText.textContent = 'ОТКЛЮЧЕНО';
-    statusText.style.color = 'var(--disconnected-color)';
-  }
-  if (btnConnect) btnConnect.disabled = false;
-  if (btnDisconnect) btnDisconnect.disabled = true;
-  if (connectionInfo) connectionInfo.classList.add('hidden');
-}
-
-function setConnecting() {
-  if (statusDot) statusDot.className = 'status-dot connecting';
-  if (statusText) {
-    statusText.textContent = 'ПОДКЛЮЧЕНИЕ...';
-    statusText.style.color = '#f39c12';
-  }
-  if (btnConnect) btnConnect.disabled = true;
-  if (btnDisconnect) btnDisconnect.disabled = true;
-}
-
-async function pollStatus() {
-  if (isReconnecting) return;
+async function showConnectionInfo(url, sessionId) {
   try {
-    const running = await invoke('is_connected');
-    if (isReconnecting) return;
-    if (running && statusText && statusText.textContent !== 'ПОДКЛЮЧЕНО') {
-      setConnected();
-    } else if (!running && statusText && statusText.textContent !== 'ОТКЛЮЧЕНО' && statusText.textContent !== 'ПОДКЛЮЧЕНИЕ...') {
-      setDisconnected();
-    }
-  } catch (e) {
-    console.warn('Ошибка опроса статуса:', e);
+    serverNameSpan.textContent = extractHostname(url);
+  } catch {
+    serverNameSpan.textContent = 'Неизвестно';
   }
+  externalIpSpan.textContent = 'Определяем…';
+  doCheckPing(url);
+  let ip = 'Неизвестно';
+  try {
+    ip = await invoke('get_current_external_ip');
+  } catch {
+    // The sample IP may be unavailable.
+  }
+  if (lastStatus.session_id === sessionId && activeUrl === url) externalIpSpan.textContent = ip;
 }
 
 // ============================================================
@@ -373,89 +386,43 @@ function extractHostname(rawUrl) {
   return new URL(normalized).hostname;
 }
 
-async function handleConnect() {
+async function handleConnect(replace = false) {
   const url = getSelectedVlessUrl();
-
   if (!url) {
-    addLog('❌ Выберите или добавьте профиль подключения', 'error');
+    addLog('Выберите или добавьте профиль подключения', 'error');
     return;
   }
-  if (!isValidProxyUrl(url)) {
-    addLog('❌ Ссылка должна начинаться с vless://, hysteria2://, hy2:// или hysteria://', 'error');
-    return;
-  }
-
-  const isAdmin = await invoke('is_admin');
-  if (!isAdmin) {
-    addLog('❌ Ошибка: нет прав администратора для режима TUN', 'error');
-    if (uacModal) uacModal.classList.remove('hidden');
-    return;
-  }
-
-  setConnecting();
-  addLog('🌐 Создаём TUN-интерфейс...', 'info');
-
   try {
-    const result = await invoke('connect_vless', { url });
-    if (result === 'connected') {
-      setConnected();
-      
-      addLog('✅ Системный VPN активен. Весь трафик защищён через прокси-сервер.', 'success');
-      const leakFixApplied = localStorage.getItem('dns_leak_fix_applied');
-      if (!leakFixApplied) {
-        addLog('🛡 Применяю защиту от DNS-leak...', 'info');
-        try {
-          await invoke('apply_dns_leak_fix');
-          localStorage.setItem('dns_leak_fix_applied', 'true');
-          addLog('✅ Защита от DNS-leak успешно применена', 'success');
-        } catch (fixErr) {
-          addLog(`❌ Ошибка применения DNS-leak: ${fixErr}`, 'warn');
-        }
-      }
-
-      if (serverNameSpan) {
-        try {
-          serverNameSpan.textContent = extractHostname(url);
-        } catch (e) {
-          serverNameSpan.textContent = 'Неизвестно';
-        }
-      }
-
-      if (externalIpSpan) externalIpSpan.textContent = "Определяем...";
-      if (connectionInfo) connectionInfo.classList.remove('hidden');
-      
-      // Запускаем замер пинга в фоне
-      doCheckPing(url);
-
-      try {
-        const ip = await invoke('get_current_external_ip');
-        if (externalIpSpan) externalIpSpan.textContent = ip;
-      } catch (err) {
-        if (externalIpSpan) externalIpSpan.textContent = "Неизвестно";
-      }
+    if (!await invoke('is_admin')) {
+      uacModal.classList.remove('hidden');
+      return;
     }
-  } catch (err) {
-    setDisconnected();
-    addLog(`❌ Ошибка подключения: ${err}`, 'error');
+    activeUrl = url;
+    await invoke('connect_vless', { url, replace });
+  } catch (error) {
+    addLog('Ошибка подключения · ' + error, 'error');
   }
 }
 
 async function handleDisconnect() {
-  if (statusDot) statusDot.className = 'status-dot connecting';
-  if (statusText) {
-    statusText.textContent = 'ОТКЛЮЧЕНО';
-    statusText.style.color = '#f39c12';
-  }
-  if (btnDisconnect) btnDisconnect.disabled = true;
-
-  addLog('⏳ Останавливаем sing-box...', 'info');
   try {
     await invoke('disconnect');
-    setDisconnected();
-    addLog('✅ sing-box остановлен. Подключение закрыто.', 'success');
-  } catch (err) {
-    setDisconnected();
-    addLog(`❌ Ошибка при отключении: ${err}`, 'error');
+  } catch (error) {
+    if (lastStatus.phase !== 'failed') addLog('Ошибка отключения · ' + error, 'error');
+  }
+}
+
+async function exportDiagnostics() {
+  try {
+    const data = await invoke('export_diagnostics');
+    const url = URL.createObjectURL(new Blob([data], { type: 'application/json' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'vlessok-diagnostics.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (error) {
+    addLog('Ошибка экспорта диагностики · ' + error, 'error');
   }
 }
 
@@ -577,31 +544,10 @@ function switchTab(tabId) {
 }
 
 async function autoReconnect() {
-  if (isReconnecting) return;
   try {
-    const wasConnected =
-      (statusText && statusText.textContent === 'ПОДКЛЮЧЕНО') ||
-      (await invoke('is_connected'));
-    if (!wasConnected) return;
-
-    isReconnecting = true;
-    addLog('🔄 Применяем новые правила (перезапуск)...', 'info');
-    setConnecting();
-    try {
-      await invoke('disconnect');
-    } catch (discErr) {
-      console.warn('Ошибка при отключении перед переподключением:', discErr);
-    }
-    setConnecting();
-
-    // Задержка 1.5 сек перед переподключением, чтобы ОС успела освободить TUN и маршруты
-    await new Promise(resolve => setTimeout(resolve, 1500));
-
-    await handleConnect();
-  } catch (e) {
-    setDisconnected();
-  } finally {
-    isReconnecting = false;
+    await invoke('refresh_session');
+  } catch (error) {
+    addLog('Не удалось передать новые правила · ' + error, 'error');
   }
 }
 
@@ -781,7 +727,7 @@ async function pickProcessFile() {
       };
     }
   } catch (err) {
-    list.innerHTML = `<div style="padding: 10px; color: var(--danger);">Ошибка: ${err}</div>`;
+    list.textContent = 'Ошибка загрузки процессов · ' + err;
   }
 }
 
@@ -821,7 +767,7 @@ function openMassImport(type, cmd, arg) {
 // ============================================================
 // Инициализация при загрузке страницы
 // ============================================================
-window.addEventListener('DOMContentLoaded', () => {
+window.addEventListener('DOMContentLoaded', async () => {
   try {
     // Находим элементы (оригинальные)
     profileSelect    = getEl('profile-select');
@@ -902,10 +848,7 @@ window.addEventListener('DOMContentLoaded', () => {
     loadProfiles();
     bindEvent(profileSelect, 'change', async () => {
       localStorage.setItem('vlessok_last_profile_id', profileSelect.value);
-      const isConnected = await invoke('is_connected');
-      if (isConnected) {
-        await autoReconnect();
-      }
+      if (['ready', 'degraded'].includes(lastStatus.phase)) await handleConnect(true);
     });
     bindEvent(btnAddProfile, 'click', () => openProfileModal(null));
     bindEvent(btnEditProfile, 'click', () => openProfileModal(profileSelect.value));
@@ -917,8 +860,7 @@ window.addEventListener('DOMContentLoaded', () => {
     bindEvent(btnSaveProfile, 'click', saveProfile);
     if (btnRefreshPing) {
       bindEvent(btnRefreshPing, 'click', () => {
-        const url = getSelectedVlessUrl();
-        if (url) doCheckPing(url);
+        if (activeUrl) doCheckPing(activeUrl);
       });
     }
 
@@ -940,7 +882,7 @@ window.addEventListener('DOMContentLoaded', () => {
     // Режим TUN теперь включен всегда, восстанавливать нечего
 
     // Привязка кнопок (оригинальные)
-    bindEvent(btnConnect, 'click', handleConnect);
+    bindEvent(btnConnect, 'click', () => handleConnect());
     bindEvent(btnDisconnect, 'click', handleDisconnect);
     bindEvent(btnCancelModal, 'click', () => {
       if (uacModal) uacModal.classList.add('hidden');
@@ -958,9 +900,10 @@ window.addEventListener('DOMContentLoaded', () => {
       addLog('🔄 Сбрасываем сетевые настройки...', 'info');
       try {
         const res = await invoke('reset_network');
-        localStorage.removeItem('dns_leak_fix_applied');
         addLog(`✅ ${res}`, 'success');
-      } catch (e) { addLog(`❌ Ошибка сброса сети: ${e}`, 'error'); }
+      } catch (e) {
+        if (lastStatus.phase !== 'failed') addLog('Ошибка сброса сети · ' + e, 'error');
+      }
     });
 
     bindEvent(btnOpenConnections, 'click', async () => {
@@ -970,6 +913,7 @@ window.addEventListener('DOMContentLoaded', () => {
         addLog(`❌ Ошибка открытия окна соединений: ${err}`, 'error');
       }
     });
+    bindEvent(getEl('btn-export-diagnostics'), 'click', exportDiagnostics);
     bindEvent(btnClearLog, 'click', () => {
       if (logOutput) logOutput.innerHTML = '';
       addLog('Лог очищен', 'info');
@@ -1021,14 +965,10 @@ window.addEventListener('DOMContentLoaded', () => {
       }
     });
 
-    // Запускаем опрос статуса каждую секунду
-    pollStatus();
-    statusPollTimer = setInterval(pollStatus, 1000);
-
-    // Загружаем правила маршрутизации
-    loadRoutingRules();
-
-    addLog('Приложение готово. Вставьте ссылку (VLESS / Hysteria) и нажмите Подключить.', 'info');
+    await listen('session-status', event => renderSession(event.payload));
+    await listen('session-message', event => addLog(event.payload, 'warn'));
+    renderSession(await invoke('session_status'));
+    await loadRoutingRules();
   } catch (err) {
     console.error('Критическая ошибка при инициализации UI:', err);
     if (logOutput) addLog(`❌ Ошибка UI: ${err.message}`, 'error');

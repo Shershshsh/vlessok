@@ -1,215 +1,76 @@
-// ============================================================
-// lib.rs — Основная библиотека бэкенда vlessok
-// ============================================================
-// Здесь:
-//   - Подключаем модули (config, singbox)
-//   - Определяем Tauri-команды для вызова из JavaScript
-//   - Инициализируем SingBoxManager как глобальное состояние Tauri
-// ============================================================
-
-// Подключаем наши модули
-mod config;   // Парсер VLESS / Hysteria / XHTTP URL → JSON
-mod platform; // OS-специфичные утилиты (Job Objects)
-mod singbox;  // Управление процессом sing-box
-mod xray;     // Управление процессом Xray (для XHTTP)
+mod config;
+mod core_process;
+mod logging;
+mod network;
+mod platform;
 pub mod routing;
+mod rule_sets;
 pub mod russia_pack;
+mod session;
+mod singbox;
+mod xray;
 
-use singbox::SingBoxManager;
-use xray::XrayManager;
+use session::{Connections, SessionService, Status};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tauri::{Manager, State};
 
-// ============================================================
-// Тип для глобального состояния — менеджеры sing-box и xray
-// Mutex нужен для безопасного доступа из разных команд
-// ============================================================
 struct AppState {
-    manager: Mutex<SingBoxManager>,
-    xray_manager: Mutex<XrayManager>,
-    xray_chained: AtomicBool,
     routing_rules: Mutex<routing::RoutingRules>,
     icon_cache: Mutex<std::collections::HashMap<String, String>>,
+    closing: AtomicBool,
 }
 
-fn get_free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .unwrap_or(10808)
-}
-
-fn wait_for_xray_port(port: u16, timeout: std::time::Duration, xray_manager: &XrayManager) -> Result<(), String> {
-    use std::net::{SocketAddr, TcpStream};
-    let deadline = std::time::Instant::now() + timeout;
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-
-    while std::time::Instant::now() < deadline {
-        if TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100)).is_ok() {
-            return Ok(());
-        }
-        if !xray_manager.is_running(None) {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            let logs = xray_manager.last_logs();
-            let _ = xray_manager.stop();
-            return Err(if logs.is_empty() {
-                "Xray завершился при старте без вывода".to_string()
-            } else {
-                format!("Xray завершился при старте:\n{}", logs)
-            });
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-
-    let alive = xray_manager.is_running(None);
-    let logs = xray_manager.last_logs();
-    let _ = xray_manager.stop();
-    if alive {
-        Err(format!("Xray не открыл SOCKS-порт {} за {} сек", port, timeout.as_secs()))
-    } else {
-        Err(format!("Xray завершился при старте:\n{}", logs))
-    }
-}
-
-// ============================================================
-// Tauri-команды (вызываются из JavaScript через invoke())
-// ============================================================
-
-/// Подключиться к VPN: парсит URL (VLESS, Hysteria 1/2, XHTTP), запускает ядра.
-/// Вызов из JS: await invoke("connect_vless", { url: "..." })
 #[tauri::command]
-async fn connect_vless(
-    url: String,
-    state: State<'_, AppState>,
-    app_handle: tauri::AppHandle,
-) -> Result<String, String> {
-    log::info!("Получена команда connect_vless");
-
-    let app_data_dir = app_handle.path().app_data_dir().unwrap_or_default();
-    
-    // Получаем текущие правила из state
-    let rules = {
-        let rules_lock = state.routing_rules.lock().unwrap();
-        rules_lock.clone()
-    };
-
-    let socks_port = get_free_port();
-
-    // Шаг 1: Парсим URL и генерируем конфигурацию
-    let proxy_config = config::parse_proxy_url(&url, Some(&rules), &app_data_dir, socks_port)
-        .map_err(|e| format!("Ошибка парсинга конфигурации: {}", e))?;
-
-    match proxy_config {
-        config::ProxyConfig::SingBoxOnly(singbox_json) => {
-            state.xray_chained.store(false, Ordering::SeqCst);
-            {
-                let xray_manager = state.xray_manager.lock()
-                    .map_err(|e| format!("Внутренняя ошибка (xray mutex): {}", e))?;
-                let _ = xray_manager.stop();
-            }
-            log::info!("Конфиг sing-box сгенерирован (Direct sing-box)");
-            let manager = state.manager.lock()
-                .map_err(|e| format!("Внутренняя ошибка (singbox mutex): {}", e))?;
-            manager.start(singbox_json, app_handle.clone())
-                .map_err(|e| format!("Ошибка запуска sing-box: {}", e))?;
-        }
-        config::ProxyConfig::XrayChained { xray_config, singbox_config } => {
-            log::info!("Конфиги сгенерированы: Xray (порт {}) + sing-box chained", socks_port);
-            state.xray_chained.store(false, Ordering::SeqCst);
-
-            // Сначала запускаем Xray и ждём порт, не блокируя state.manager
-            {
-                let xray_manager = state.xray_manager.lock()
-                    .map_err(|e| format!("Внутренняя ошибка (xray mutex): {}", e))?;
-                xray_manager.start(xray_config, app_handle.clone())
-                    .map_err(|e| format!("Ошибка запуска Xray: {}", e))?;
-
-                wait_for_xray_port(socks_port, std::time::Duration::from_secs(5), &xray_manager)?;
-            }
-
-            let start_res = {
-                let manager = state.manager.lock()
-                    .map_err(|e| format!("Внутренняя ошибка (singbox mutex): {}", e))?;
-                manager.start(singbox_config, app_handle.clone())
-            };
-
-            if let Err(e) = start_res {
-                if let Ok(xray_manager) = state.xray_manager.lock() {
-                    let _ = xray_manager.stop();
-                }
-                return Err(format!("Ошибка запуска sing-box: {}", e));
-            }
-            state.xray_chained.store(true, Ordering::SeqCst);
-        }
-    }
-
-    Ok("connected".to_string())
+fn connect_vless(url: String, replace: bool, state: State<'_, AppState>, service: State<'_, SessionService>) -> Result<(), String> {
+    let rules = state.routing_rules.lock().unwrap();
+    service.connect(url, rules.clone(), replace)
 }
 
-/// Отключиться от VPN: останавливает sing-box и xray.
-/// Вызов из JS: await invoke("disconnect")
 #[tauri::command]
-async fn disconnect(state: State<'_, AppState>) -> Result<String, String> {
-    log::info!("Получена команда disconnect");
-
-    state.xray_chained.store(false, Ordering::SeqCst);
-
-    let res_sing = {
-        let manager = state.manager.lock()
-            .map_err(|e| format!("Внутренняя ошибка (mutex): {}", e))?;
-        manager.stop()
-    };
-    let res_xray = {
-        let xray_manager = state.xray_manager.lock()
-            .map_err(|e| format!("Внутренняя ошибка (mutex): {}", e))?;
-        xray_manager.stop()
-    };
-
-    if let Err(e) = res_sing {
-        return Err(format!("Ошибка остановки sing-box: {}", e));
-    }
-    if let Err(e) = res_xray {
-        return Err(format!("Ошибка остановки xray: {}", e));
-    }
-
-    Ok("disconnected".to_string())
+fn refresh_session(state: State<'_, AppState>, service: State<'_, SessionService>) -> Result<(), String> {
+    let rules = state.routing_rules.lock().unwrap();
+    service.refresh(rules.clone())
 }
 
-/// Проверить статус: запущен ли sing-box (и xray в chained-режиме).
-/// Вызов из JS: await invoke("is_connected")
-/// Возвращает true/false
 #[tauri::command]
-fn is_connected(state: State<'_, AppState>, app: tauri::AppHandle) -> bool {
-    let sb_ok = match state.manager.lock() {
-        Ok(m) => m.is_running(Some(&app)),
-        Err(_) => return false,
-    };
+fn session_status(service: State<'_, SessionService>) -> Status {
+    service.status()
+}
 
-    if !sb_ok {
-        if state.xray_chained.swap(false, Ordering::SeqCst) {
-            if let Ok(x) = state.xray_manager.lock() {
-                let _ = x.stop();
-            }
-        }
-        return false;
-    }
+#[tauri::command]
+fn validate_profile(url: String) -> Result<(), String> {
+    config::validate_profile(&url)
+}
 
-    if state.xray_chained.load(Ordering::SeqCst) {
-        let xray_ok = match state.xray_manager.lock() {
-            Ok(x) => x.is_running(Some(&app)),
-            Err(_) => false,
-        };
-        if !xray_ok {
-            state.xray_chained.store(false, Ordering::SeqCst);
-            if let Ok(m) = state.manager.lock() {
-                let _ = m.stop();
-            }
-            return false;
-        }
-    }
+#[tauri::command]
+async fn session_connections(app: tauri::AppHandle) -> Result<Connections, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<SessionService>().connections())
+        .await.map_err(|e| e.to_string())?
+}
 
-    true
+#[tauri::command]
+fn export_diagnostics(service: State<'_, SessionService>) -> Result<String, String> {
+    service.diagnostics()
+}
+
+async fn wait_for_cleanup(
+    rx: std::sync::mpsc::Receiver<Result<(), String>>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv().map_err(|_| "Менеджер сессии завершён".to_string())?
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn disconnect(service: State<'_, SessionService>) -> Result<(), String> {
+    wait_for_cleanup(service.stop(false, false)?).await
+}
+
+#[tauri::command]
+async fn reset_network(service: State<'_, SessionService>) -> Result<String, String> {
+    wait_for_cleanup(service.stop(true, false)?).await?;
+    Ok("Сессия закрыта, параметры DNS восстановлены, кэш очищен.".into())
 }
 
 #[tauri::command]
@@ -227,17 +88,18 @@ fn resolve_logs_dir() -> std::path::PathBuf {
 }
 
 #[tauri::command]
-fn set_debug_logging(enabled: bool) {
+fn set_debug_logging(enabled: bool) -> Result<(), String> {
     let logs_dir = resolve_logs_dir();
-    if !logs_dir.exists() {
-        let _ = std::fs::create_dir_all(&logs_dir);
-    }
+    std::fs::create_dir_all(&logs_dir).map_err(|error| error.to_string())?;
     let marker = logs_dir.join("debug.enabled");
     if enabled {
-        let _ = std::fs::File::create(marker);
-    } else {
-        let _ = std::fs::remove_file(marker);
+        std::fs::File::create(marker).map_err(|error| error.to_string())?;
+    } else if let Err(error) = std::fs::remove_file(marker) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(error.to_string());
+        }
     }
+    Ok(())
 }
 
 #[tauri::command]
@@ -258,59 +120,7 @@ fn relaunch_as_admin() -> Result<(), String> {
     Err("Пользователь отменил запрос прав или произошла ошибка".to_string())
 }
 
-#[tauri::command]
-fn apply_dns_leak_fix() -> Result<(), String> {
-    log::info!("Применяю защиту от DNS-leak...");
-    let script = r#"
-        Set-DnsClientGlobalSetting -SuffixSearchList @()
-        reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient" /v DisableSmartNameResolution /t REG_DWORD /d 1 /f
-        reg add "HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters" /v DisableParallelAandAAAA /t REG_DWORD /d 1 /f
-    "#;
-    let status = std::process::Command::new("powershell")
-        .arg("-Command")
-        .arg(script)
-        .status()
-        .map_err(|e| format!("Ошибка PowerShell: {}", e))?;
-    
-    if status.success() {
-        Ok(())
-    } else {
-        Err("Не удалось применить настройки DNS. Нужны права администратора.".to_string())
-    }
-}
 
-#[tauri::command]
-async fn reset_network(state: State<'_, AppState>) -> Result<String, String> {
-    log::info!("Сброс сетевых настроек...");
-
-    state.xray_chained.store(false, Ordering::SeqCst);
-    if let Ok(manager) = state.manager.lock() {
-        let _ = manager.stop();
-    }
-    if let Ok(xray_manager) = state.xray_manager.lock() {
-        let _ = xray_manager.stop();
-    }
-
-    // 1. Удаляем TUN-интерфейс
-    let _ = std::process::Command::new("netsh")
-        .args(["interface", "delete", "name=vlessok-tun"])
-        .status();
-
-    // 2. Отменяем изменения DNS и сбрасываем кэш
-    let script = r#"
-        Set-DnsClientGlobalSetting -ResetServerAddresses
-        reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient" /v DisableSmartNameResolution /f
-        reg delete "HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters" /v DisableParallelAandAAAA /f
-        ipconfig /flushdns
-    "#;
-
-    let _ = std::process::Command::new("powershell")
-        .arg("-Command")
-        .arg(script)
-        .status();
-
-    Ok("Сеть успешно сброшена.".to_string())
-}
 
 #[tauri::command]
 async fn get_current_external_ip() -> Result<String, String> {
@@ -339,7 +149,7 @@ async fn check_ping(url: String) -> Result<u64, String> {
     use std::net::{TcpStream, ToSocketAddrs};
     use std::time::{Instant, Duration};
 
-    let (normalized_url, _) = config::normalize_port_hopping_url(url.trim());
+    let (normalized_url, _) = config::normalize_port_hopping_url(url.trim())?;
     let parsed = Url::parse(&normalized_url).map_err(|e| format!("Invalid URL: {}", e))?;
     let host = parsed.host_str().ok_or("No host in URL")?;
     let port = parsed.port().unwrap_or(443);
@@ -412,84 +222,68 @@ fn get_routing_rules(state: State<'_, AppState>) -> routing::RoutingRules {
     state.routing_rules.lock().unwrap().clone()
 }
 
+fn update_rules<T>(
+    state: &AppState,
+    app: &tauri::AppHandle,
+    change: impl FnOnce(&mut routing::RoutingRules) -> Result<T, String>,
+) -> Result<T, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let mut rules = state.routing_rules.lock().unwrap();
+    let mut updated = rules.clone();
+    let value = change(&mut updated)?;
+    updated.save(&dir)?;
+    let refresh_lists = rules.geo_rules != updated.geo_rules || rules.routing_mode != updated.routing_mode;
+    *rules = updated;
+    if refresh_lists {
+        rule_sets::update(&dir, &rules);
+    }
+    Ok(value)
+}
+
 #[tauri::command]
 fn set_routing_mode(mode: String, state: State<'_, AppState>, app_handle: tauri::AppHandle) -> Result<(), String> {
-    let mut rules = state.routing_rules.lock().unwrap();
-    let routing_mode = if mode == "rule" {
-        routing::RoutingMode::Rule
-    } else {
-        routing::RoutingMode::Global
+    let mode = match mode.as_str() {
+        "rule" => routing::RoutingMode::Rule,
+        "global" => routing::RoutingMode::Global,
+        _ => return Err("Неизвестный режим маршрутизации".into()),
     };
-    rules.set_mode(routing_mode);
-    
-    let path = app_handle.path().app_data_dir().unwrap_or_default();
-    rules.save(&path).map_err(|e| e.to_string())
+    update_rules(&state, &app_handle, |rules| { rules.set_mode(mode); Ok(()) })
 }
 
 #[tauri::command]
 fn add_domain_rule(domain: String, state: State<'_, AppState>, app_handle: tauri::AppHandle) -> Result<String, String> {
-    let mut rules = state.routing_rules.lock().unwrap();
-    let normalized = rules.add_domain(&domain)?;
-    
-    let path = app_handle.path().app_data_dir().unwrap_or_default();
-    rules.save(&path).map_err(|e| e.to_string())?;
-    Ok(normalized)
+    update_rules(&state, &app_handle, |rules| rules.add_domain(&domain))
 }
 
 #[tauri::command]
 fn remove_domain_rule(domain: String, state: State<'_, AppState>, app_handle: tauri::AppHandle) -> Result<(), String> {
-    let mut rules = state.routing_rules.lock().unwrap();
-    rules.remove_domain(&domain);
-    
-    let path = app_handle.path().app_data_dir().unwrap_or_default();
-    rules.save(&path).map_err(|e| e.to_string())
+    update_rules(&state, &app_handle, |rules| { rules.remove_domain(&domain); Ok(()) })
 }
 
 #[tauri::command]
 fn add_geo_rule(rule: String, state: State<'_, AppState>, app_handle: tauri::AppHandle) -> Result<String, String> {
-    let mut rules = state.routing_rules.lock().unwrap();
-    let added = rules.add_geo_rule(&rule)?;
-    
-    let path = app_handle.path().app_data_dir().unwrap_or_default();
-    rules.save(&path).map_err(|e| e.to_string())?;
-    Ok(added)
+    update_rules(&state, &app_handle, |rules| rules.add_geo_rule(&rule))
 }
 
 #[tauri::command]
 fn remove_geo_rule(rule: String, state: State<'_, AppState>, app_handle: tauri::AppHandle) -> Result<(), String> {
-    let mut rules = state.routing_rules.lock().unwrap();
-    rules.remove_geo_rule(&rule);
-    
-    let path = app_handle.path().app_data_dir().unwrap_or_default();
-    rules.save(&path).map_err(|e| e.to_string())
+    update_rules(&state, &app_handle, |rules| { rules.remove_geo_rule(&rule); Ok(()) })
 }
 
 #[tauri::command]
 fn add_process_rule(process: String, state: State<'_, AppState>, app_handle: tauri::AppHandle) -> Result<String, String> {
-    let mut rules = state.routing_rules.lock().unwrap();
-    let added = rules.add_process(&process)?;
-    
-    let path = app_handle.path().app_data_dir().unwrap_or_default();
-    rules.save(&path).map_err(|e| e.to_string())?;
-    Ok(added)
+    update_rules(&state, &app_handle, |rules| rules.add_process(&process))
 }
 
 #[tauri::command]
 fn remove_process_rule(process: String, state: State<'_, AppState>, app_handle: tauri::AppHandle) -> Result<(), String> {
-    let mut rules = state.routing_rules.lock().unwrap();
-    rules.remove_process(&process);
-    
-    let path = app_handle.path().app_data_dir().unwrap_or_default();
-    rules.save(&path).map_err(|e| e.to_string())
+    update_rules(&state, &app_handle, |rules| { rules.remove_process(&process); Ok(()) })
 }
 
 #[tauri::command]
 fn set_all_routing_rules(new_rules: routing::RoutingRules, state: State<'_, AppState>, app_handle: tauri::AppHandle) -> Result<(), String> {
-    let mut rules = state.routing_rules.lock().unwrap();
-    *rules = new_rules;
-
-    let path = app_handle.path().app_data_dir().unwrap_or_default();
-    rules.save(&path).map_err(|e| e.to_string())
+    let validated = routing::RoutingRules::validated(new_rules)?;
+    update_rules(&state, &app_handle, |rules| { *rules = validated; Ok(()) })
 }
 
 #[derive(serde::Serialize)]
@@ -679,75 +473,67 @@ fn get_process_icons_batched(process_names: Vec<String>, state: State<'_, AppSta
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Создаем директорию logs рядом с exe если её нет
-    let logs_dir = resolve_logs_dir();
-    if !logs_dir.exists() {
-        let _ = std::fs::create_dir_all(&logs_dir);
-    }
+    logging::init(&resolve_logs_dir());
+    log::info!("vlessok {} запускается", env!("CARGO_PKG_VERSION"));
 
-    let debug_enabled = logs_dir.join("debug.enabled").exists();
-    let log_path = if debug_enabled {
-        let now = chrono::Local::now();
-        logs_dir.join(format!("vlessok_{}.log", now.format("%Y%m%d_%H%M%S")))
-    } else {
-        logs_dir.join("vlessok_latest.log")
-    };
-    let default_level = if debug_enabled { "debug" } else { "info" };
-
-    if let Ok(log_file) = std::fs::File::create(&log_path) {
-        env_logger::Builder::from_env(
-            env_logger::Env::default().default_filter_or(default_level)
-        )
-        .target(env_logger::Target::Pipe(Box::new(log_file)))
-        .init();
-    } else {
-        env_logger::Builder::from_env(
-            env_logger::Env::default().default_filter_or(default_level)
-        ).init();
-    }
-
-    log::info!("vlessok запускается...");
-
-    // Очистка зависшего TUN-интерфейса при старте
-    let _ = std::process::Command::new("netsh")
-        .args(["interface", "delete", "name=vlessok-tun"])
-        .output(); // Используем output чтобы не выводить в консоль если ошибка (например, интерфейса нет)
-
-    // Создаём глобальное состояние приложения
     let app_state = AppState {
-        manager: Mutex::new(SingBoxManager::new()),
-        xray_manager: Mutex::new(XrayManager::new()),
-        xray_chained: AtomicBool::new(false),
         routing_rules: Mutex::new(routing::RoutingRules::default()),
         icon_cache: Mutex::new(std::collections::HashMap::new()),
+        closing: AtomicBool::new(false),
     };
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let path = app.path().app_data_dir().unwrap_or_default();
+            let path = app.path().app_data_dir()?;
+            app.manage(SessionService::spawn(app.handle().clone(), path.clone()));
             
             // Пытаемся загрузить правила при старте
-            if let Ok(rules) = routing::RoutingRules::load(&path) {
-                let state: State<AppState> = app.state();
-                *state.routing_rules.lock().unwrap() = rules;
+            match routing::RoutingRules::load(&path) {
+                Ok(rules) => {
+                    rule_sets::update(&path, &rules);
+                    let state: State<AppState> = app.state();
+                    *state.routing_rules.lock().unwrap() = rules;
+                }
+                Err(error) => log::error!("Загрузка правил маршрутизации: {error}"),
             }
 
-            // Запускаем фоновое обновление списков Russia Pack
-            russia_pack::ensure_russia_pack_files(&path);
+            match russia_pack::ensure_base(&path) {
+                Ok(()) => russia_pack::ensure_russia_pack_files(&path),
+                Err(error) => log::error!("{error}"),
+            }
 
             Ok(())
         })
-        // Обработка закрытия окна (Уровень 1 защиты)
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
-                if window.label() == "main" {
-                    log::info!("Основное окно закрывается, останавливаем sing-box и xray...");
-                    let state = window.state::<AppState>();
-                    let _ = state.manager.lock().map(|m| m.stop());
-                    let _ = state.xray_manager.lock().map(|m| m.stop());
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() != "main" {
+                    return;
                 }
+                api.prevent_close();
+                let state = window.state::<AppState>();
+                if state.closing.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let window = window.clone();
+                tauri::async_runtime::spawn(async move {
+                    let result = match window.state::<SessionService>().stop(false, true) {
+                        Ok(reply) => wait_for_cleanup(reply).await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
+                        log::error!("Завершение сетевой сессии: {error}");
+                        window.state::<AppState>().closing.store(false, Ordering::Release);
+                    } else {
+                        if let Some(monitor) = window.app_handle().get_webview_window("connections") {
+                            let _ = monitor.destroy();
+                        }
+                        if let Err(error) = window.destroy() {
+                            log::error!("Закрытие окна: {error}");
+                        }
+                    }
+                });
             }
         })
         // Регистрируем глобальное состояние
@@ -756,11 +542,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             connect_vless,
             disconnect,
-            is_connected,
+            session_status,
+            validate_profile,
+            refresh_session,
+            session_connections,
+            export_diagnostics,
             is_admin,
             set_debug_logging,
             relaunch_as_admin,
-            apply_dns_leak_fix,
             reset_network,
             get_current_external_ip,
             get_routing_rules,

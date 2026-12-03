@@ -2,13 +2,13 @@
 // config.rs — Парсер URL (VLESS, Hysteria 1/2, XHTTP) → Конфиги
 // ============================================================
 // Поддерживаемые схемы:
-//   - vless://... (TCP, Reality, Vision, WS, gRPC — sing-box)
+//   - vless://... (Reality через Xray + sing-box; TLS/plain TCP, WS, gRPC — sing-box)
 //   - vless://... (type=xhttp / splithttp — связка Xray + sing-box)
 //   - hysteria2://... / hy2://... (sing-box)
 //   - hysteria://... (sing-box)
 // ============================================================
 
-use serde_json::json;
+use serde_json::{json, Value};
 use url::Url;
 use crate::routing::{RoutingMode, RoutingRules};
 use std::collections::HashMap;
@@ -19,7 +19,7 @@ use std::path::Path;
 pub enum ProxyConfig {
     /// Запускается только sing-box
     SingBoxOnly(String),
-    /// Запускается связка: Xray (для XHTTP) + sing-box (для TUN и маршрутизации)
+    /// Запускается связка: Xray (для VLESS Reality и XHTTP/SplitHTTP) + sing-box (для TUN и маршрутизации)
     XrayChained {
         xray_config: String,
         singbox_config: String,
@@ -27,74 +27,51 @@ pub enum ProxyConfig {
 }
 
 /// Декодирование percent-encoding (URL-decode) без внешних зависимостей
-fn percent_decode(input: &str) -> String {
+fn percent_decode(input: &str) -> Result<String, String> {
     let mut bytes = Vec::new();
     let mut chars = input.bytes();
     while let Some(b) = chars.next() {
         if b == b'%' {
-            let h1 = chars.next();
-            let h2 = chars.next();
-            if let (Some(c1), Some(c2)) = (h1, h2) {
-                let hex_str = [c1, c2];
-                if let Ok(s) = std::str::from_utf8(&hex_str) {
-                    if let Ok(byte) = u8::from_str_radix(s, 16) {
-                        bytes.push(byte);
-                        continue;
-                    }
-                }
-            }
+            let digits = [chars.next().unwrap_or_default(), chars.next().unwrap_or_default()];
+            let byte = std::str::from_utf8(&digits).ok().and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                .filter(|_| digits.iter().all(u8::is_ascii_hexdigit))
+                .ok_or("Недопустимая percent-encoding последовательность в учётных данных")?;
+            bytes.push(byte);
+        } else {
+            bytes.push(b);
         }
-        bytes.push(b);
     }
-    String::from_utf8_lossy(&bytes).to_string()
+    String::from_utf8(bytes).map_err(|_| "Учётные данные должны быть в UTF-8".into())
 }
 
-/// Разбирает строку портов вида "20000-30000" или "443,20000-30000" в формат sing-box ("20000:30000", "443:443").
-/// Возвращает (первый_одиночный_порт, список_диапазонов).
-fn parse_port_ranges(spec: &str) -> (Option<String>, Vec<String>) {
-    let mut first_port: Option<String> = None;
+/// Returns the first port (for URL parsing) and the validated sing-box ranges.
+fn parse_port_ranges(spec: &str) -> Result<(u16, Vec<String>), String> {
+    let parse_port = |input: &str| input.trim().parse::<u16>().ok().filter(|port| *port > 0)
+        .ok_or("Недопустимый порт Hysteria 2");
+    let mut first = None;
     let mut ranges = Vec::new();
-
-    for raw_part in spec.split(',') {
-        let part = raw_part.trim();
-        if part.is_empty() {
-            continue;
+    for item in spec.split(',') {
+        let (start, end) = item.split_once('-').or_else(|| item.split_once(':')).unwrap_or((item, item));
+        let start = parse_port(start)?;
+        let end = parse_port(end)?;
+        if end < start {
+            return Err("Начальный порт Hysteria 2 превышает конечный".into());
         }
-        let sep = if part.contains('-') {
-            Some('-')
-        } else if part.contains(':') {
-            Some(':')
-        } else {
-            None
-        };
-        if let Some(s) = sep {
-            if let Some((a, b)) = part.split_once(s) {
-                let a = a.trim();
-                let b = b.trim();
-                if a.parse::<u16>().is_ok() && b.parse::<u16>().is_ok() {
-                    if first_port.is_none() {
-                        first_port = Some(a.to_string());
-                    }
-                    ranges.push(format!("{}:{}", a, b));
-                }
-            }
-        } else if part.parse::<u16>().is_ok() {
-            if first_port.is_none() {
-                first_port = Some(part.to_string());
-            }
-            ranges.push(format!("{}:{}", part, part));
-        }
+        first.get_or_insert(start);
+        ranges.push(format!("{start}:{end}"));
     }
-
-    (first_port, ranges)
+    Ok((first.ok_or("Нет портов Hysteria 2")?, ranges))
 }
 
 /// Нормализует URL с Hysteria 2 port hopping (например, `hy2://pass@host:20000-30000?...`),
 /// чтобы `Url::parse` не падал на диапазоне портов. Возвращает (нормализованный_URL, диапазоны_singbox).
-pub fn normalize_port_hopping_url(raw_url: &str) -> (String, Vec<String>) {
+pub fn normalize_port_hopping_url(raw_url: &str) -> Result<(String, Vec<String>), String> {
     let Some(scheme_pos) = raw_url.find("://") else {
-        return (raw_url.to_string(), Vec::new());
+        return Ok((raw_url.to_string(), Vec::new()));
     };
+    if !matches!(raw_url[..scheme_pos].to_ascii_lowercase().as_str(), "hy2" | "hysteria2") {
+        return Ok((raw_url.to_string(), Vec::new()));
+    }
     let after_scheme_idx = scheme_pos + 3;
     let after_scheme = &raw_url[after_scheme_idx..];
 
@@ -113,7 +90,7 @@ pub fn normalize_port_hopping_url(raw_url: &str) -> (String, Vec<String>) {
     };
 
     let Some(colon_rel) = colon_in_host_port else {
-        return (raw_url.to_string(), Vec::new());
+        return Ok((raw_url.to_string(), Vec::new()));
     };
 
     let port_start = after_scheme_idx + host_offset + colon_rel + 1;
@@ -121,19 +98,12 @@ pub fn normalize_port_hopping_url(raw_url: &str) -> (String, Vec<String>) {
     let port_part = &raw_url[port_start..port_end];
 
     if !port_part.contains('-') && !port_part.contains(',') {
-        return (raw_url.to_string(), Vec::new());
+        return Ok((raw_url.to_string(), Vec::new()));
     }
 
-    let (first_port, ranges) = parse_port_ranges(port_part);
-    if let (Some(first), false) = (first_port, ranges.is_empty()) {
-        let mut normalized = String::with_capacity(raw_url.len());
-        normalized.push_str(&raw_url[..port_start]);
-        normalized.push_str(&first);
-        normalized.push_str(&raw_url[port_end..]);
-        (normalized, ranges)
-    } else {
-        (raw_url.to_string(), Vec::new())
-    }
+    let (first, ranges) = parse_port_ranges(port_part)?;
+    let normalized = format!("{}{}{}", &raw_url[..port_start], first, &raw_url[port_end..]);
+    Ok((normalized, ranges))
 }
 
 fn is_private_or_loopback(host: &str) -> bool {
@@ -161,30 +131,47 @@ fn parse_alpn(params: &HashMap<String, String>) -> Option<Vec<String>> {
     if list.is_empty() { None } else { Some(list) }
 }
 
-/// Основная точка входа: парсит URL любого поддерживаемого протокола и генерирует конфиги.
+struct ParsedProfile {
+    server: String,
+    outbound: Value,
+    xray: Option<String>,
+}
+
+fn parse_profile(url: &str, socks_port: u16) -> Result<ParsedProfile, String> {
+    let (normalized, ports) = normalize_port_hopping_url(url.trim())?;
+    let parsed = Url::parse(&normalized).map_err(|e| format!("Не удалось разобрать URL: {e}"))?;
+    let server = parsed.host_str().ok_or("Адрес сервера не найден в URL")?
+        .trim_start_matches('[').trim_end_matches(']').to_owned();
+    if parsed.port() == Some(0) {
+        return Err("Порт должен быть в диапазоне 1–65535".into());
+    }
+    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    let (outbound, xray) = match parsed.scheme() {
+        "vless" => parse_vless(&parsed, &server, &params, socks_port)?,
+        "hy2" | "hysteria2" => (parse_hysteria2(&parsed, &server, &params, &ports)?, None),
+        "hysteria" => (parse_hysteria1(&parsed, &server, &params)?, None),
+        other => return Err(format!("Неподдерживаемая схема URL: {other}")),
+    };
+    Ok(ParsedProfile { server, outbound, xray })
+}
+
+pub fn validate_profile(url: &str) -> Result<(), String> {
+    parse_profile(url, 10808).map(|_| ())
+}
+
 pub fn parse_proxy_url(
     url_str: &str,
     routing_rules: Option<&RoutingRules>,
     app_data_dir: &Path,
     socks_port: u16,
 ) -> Result<ProxyConfig, String> {
-    let raw_url = url_str.trim();
-    let (normalized_url, port_ranges) = normalize_port_hopping_url(raw_url);
-
-    let parsed = Url::parse(&normalized_url)
-        .map_err(|e| format!("Не удалось разобрать URL: {}", e))?;
-
-    let scheme = parsed.scheme().to_lowercase();
-
-    match scheme.as_str() {
-        "vless" => parse_vless(&parsed, routing_rules, app_data_dir, socks_port),
-        "hysteria2" | "hy2" => parse_hysteria2(&parsed, &port_ranges, routing_rules, app_data_dir),
-        "hysteria" => parse_hysteria1(&parsed, routing_rules, app_data_dir),
-        other => Err(format!(
-            "Неподдерживаемая схема URL: '{}'. Поддерживаются: 'vless://', 'hysteria2://', 'hy2://', 'hysteria://'",
-            other
-        )),
-    }
+    let profile = parse_profile(url_str, socks_port)?;
+    let singbox_config = build_singbox_config(profile.outbound, &profile.server, routing_rules,
+        app_data_dir, profile.xray.is_some())?;
+    Ok(match profile.xray {
+        Some(xray_config) => ProxyConfig::XrayChained { xray_config, singbox_config },
+        None => ProxyConfig::SingBoxOnly(singbox_config),
+    })
 }
 
 /// Для обратной совместимости со старыми вызовами и тестами
@@ -200,160 +187,142 @@ pub fn vless_url_to_singbox_config(
     }
 }
 
-/// Парсинг VLESS URL (с детектом обычного VLESS или XHTTP)
 fn parse_vless(
     parsed: &Url,
-    routing_rules: Option<&RoutingRules>,
-    app_data_dir: &Path,
+    server: &str,
+    params: &HashMap<String, String>,
     socks_port: u16,
-) -> Result<ProxyConfig, String> {
+) -> Result<(Value, Option<String>), String> {
     let uuid = parsed.username();
-    if uuid.is_empty() {
-        return Err("UUID не найден в URL (ожидается vless://UUID@host:port)".to_string());
-    }
     validate_uuid(uuid)?;
-
-    let raw_server = parsed
-        .host_str()
-        .ok_or_else(|| "Адрес сервера не найден в URL".to_string())?;
-    let server = raw_server.trim_start_matches('[').trim_end_matches(']').to_string();
-
-    let port = parsed
-        .port()
-        .ok_or_else(|| "Порт не найден в URL (ожидается vless://UUID@host:PORT)".to_string())?;
-
-    let params: HashMap<String, String> = parsed
-        .query_pairs()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
+    let port = parsed.port().ok_or("Порт не найден в URL (ожидается vless://UUID@host:PORT)")?;
 
     let net_type = params.get("type").map(|s| s.to_lowercase()).unwrap_or_default();
+    let security = params
+        .get("security")
+        .map(|s| s.to_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "none".to_string());
 
-    // Проверяем, является ли это XHTTP / SplitHTTP
-    if net_type == "xhttp" || net_type == "splithttp" {
-        // --- VLESS + XHTTP (через Xray-core) ---
-        let xray_config = build_xray_xhttp_config(uuid, &server, port, &params, socks_port)?;
-
-        // В sing-box настраиваем socks5 outbound к локальному Xray
-        let socks_outbound = json!({
+    if vless_uses_xray(&net_type, &security, params)? {
+        let xray_config = build_xray_vless_config(uuid, server, port, &net_type, &security, params, socks_port)?;
+        let outbound = json!({
             "type": "socks",
             "tag": "proxy",
             "server": "127.0.0.1",
             "server_port": socks_port
         });
+        return Ok((outbound, Some(xray_config)));
+    }
 
-        let singbox_config = build_singbox_config(
-            socks_outbound,
-            &server,
-            routing_rules,
-            app_data_dir,
-            true, // is_xray_chained
-        )?;
+    // --- Остальные VLESS-варианты (TLS/plain TCP, WS, gRPC без Reality — нативно в sing-box) ---
+    let sni = params.get("sni").filter(|s| !s.is_empty()).cloned().unwrap_or_default();
+    let public_key = params.get("pbk").filter(|s| !s.is_empty())
+        .or_else(|| params.get("password")).cloned().unwrap_or_default();
+    let short_id = params.get("sid").cloned().unwrap_or_default();
+    let fingerprint = params
+        .get("fp")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| "chrome".to_string());
+    let flow = params.get("flow").filter(|s| !s.is_empty()).cloned();
 
-        Ok(ProxyConfig::XrayChained {
-            xray_config,
-            singbox_config,
-        })
+    let security_str = security.as_str();
+    let tls_block = if security_str == "none" {
+        json!({ "enabled": false })
     } else {
-        // --- Обычный VLESS (нативно в sing-box) ---
-        let sni = params.get("sni").filter(|s| !s.is_empty()).cloned().unwrap_or_default();
-        let public_key = params.get("pbk").filter(|s| !s.is_empty()).cloned().unwrap_or_default();
-        let short_id = params.get("sid").cloned().unwrap_or_default();
-        let fingerprint = params
-            .get("fp")
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .unwrap_or_else(|| "chrome".to_string());
-        let flow = params.get("flow").filter(|s| !s.is_empty()).cloned();
-
-        let security = params.get("security").map(|s| s.as_str()).unwrap_or("none");
-        let tls_block = if security == "none" || security.is_empty() {
-            json!({ "enabled": false })
-        } else {
-            let mut t = json!({
+        let mut t = json!({
+            "enabled": true,
+            "server_name": sni,
+            "utls": {
                 "enabled": true,
-                "server_name": sni,
-                "utls": {
-                    "enabled": true,
-                    "fingerprint": fingerprint
-                }
-            });
-            if security == "reality" {
-                t["reality"] = json!({
-                    "enabled": true,
-                    "public_key": public_key,
-                    "short_id": short_id
-                });
-            } else {
-                let insecure = params
-                    .get("insecure")
-                    .or_else(|| params.get("allowInsecure"))
-                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                    .unwrap_or(false);
-                if insecure {
-                    t["insecure"] = json!(true);
-                }
+                "fingerprint": fingerprint
             }
-            if let Some(alpn) = parse_alpn(&params) {
-                t["alpn"] = json!(alpn);
-            }
-            t
-        };
-
-        let mut vless_outbound = json!({
-            "type": "vless",
-            "tag": "proxy",
-            "server": server,
-            "server_port": port,
-            "uuid": uuid,
-            "tls": tls_block
         });
-
-        if let Some(flow_value) = flow {
-            vless_outbound["flow"] = json!(flow_value);
-        }
-
-        // Поддержка WebSocket / gRPC транспортов в sing-box
-        if net_type == "ws" {
-            let path = params.get("path").cloned().unwrap_or_else(|| "/".to_string());
-            let host_header = params.get("host").cloned().unwrap_or_default();
-            let mut ws_obj = json!({
-                "type": "ws",
-                "path": path
+        if security_str == "reality" {
+            t["reality"] = json!({
+                "enabled": true,
+                "public_key": public_key,
+                "short_id": short_id
             });
-            if !host_header.is_empty() {
-                ws_obj["headers"] = json!({ "Host": host_header });
+        } else {
+            let insecure = params
+                .get("insecure")
+                .or_else(|| params.get("allowInsecure"))
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if insecure {
+                t["insecure"] = json!(true);
             }
-            vless_outbound["transport"] = ws_obj;
-        } else if net_type == "grpc" {
-            let service_name = params.get("serviceName").or_else(|| params.get("path")).cloned().unwrap_or_default();
-            vless_outbound["transport"] = json!({
-                "type": "grpc",
-                "service_name": service_name
-            });
         }
+        if let Some(alpn) = parse_alpn(params) {
+            t["alpn"] = json!(alpn);
+        }
+        t
+    };
 
-        let singbox_config = build_singbox_config(
-            vless_outbound,
-            &server,
-            routing_rules,
-            app_data_dir,
-            false,
-        )?;
+    let mut vless_outbound = json!({
+        "type": "vless",
+        "tag": "proxy",
+        "server": server,
+        "server_port": port,
+        "uuid": uuid,
+        "tls": tls_block
+    });
 
-        Ok(ProxyConfig::SingBoxOnly(singbox_config))
+    if let Some(flow_value) = flow {
+        vless_outbound["flow"] = json!(flow_value);
+    }
+
+    // Поддержка WebSocket / gRPC транспортов в sing-box
+    if net_type == "ws" {
+        let path = params.get("path").cloned().unwrap_or_else(|| "/".to_string());
+        let host_header = params.get("host").cloned().unwrap_or_default();
+        let mut ws_obj = json!({
+            "type": "ws",
+            "path": path
+        });
+        if !host_header.is_empty() {
+            ws_obj["headers"] = json!({ "Host": host_header });
+        }
+        vless_outbound["transport"] = ws_obj;
+    } else if net_type == "grpc" {
+        let service_name = params.get("serviceName").or_else(|| params.get("path")).cloned().unwrap_or_default();
+        vless_outbound["transport"] = json!({
+            "type": "grpc",
+            "service_name": service_name
+        });
+    }
+
+    Ok((vless_outbound, None))
+}
+
+fn vless_uses_xray(transport: &str, security: &str, params: &HashMap<String, String>) -> Result<bool, String> {
+    if !matches!(security, "none" | "tls" | "reality") {
+        return Err(format!("VLESS: неподдерживаемый параметр security={security}"));
+    }
+    if security == "reality" &&
+        params.get("pbk").filter(|key| !key.is_empty())
+            .or_else(|| params.get("password").filter(|key| !key.is_empty())).is_none() {
+        return Err("VLESS Reality: требуется параметр pbk".into());
+    }
+    match (transport, security) {
+        ("xhttp" | "splithttp", _) | ("" | "tcp" | "raw" | "grpc", "reality") => Ok(true),
+        ("" | "tcp" | "raw" | "grpc" | "ws", _) => Ok(false),
+        _ => Err(format!("VLESS: неподдерживаемый транспорт type={transport}")),
     }
 }
 
-/// Генерация конфига для Xray-core (VLESS + XHTTP / SplitHTTP)
-fn build_xray_xhttp_config(
+/// Генерация конфига для Xray-core (VLESS Reality TCP/gRPC и XHTTP / SplitHTTP)
+fn build_xray_vless_config(
     uuid: &str,
     server: &str,
     port: u16,
+    net_type: &str,
+    security: &str,
     params: &HashMap<String, String>,
     socks_port: u16,
 ) -> Result<String, String> {
-    let security = params.get("security").map(|s| s.as_str()).unwrap_or("none");
     let sni = params.get("sni").filter(|s| !s.is_empty()).cloned().unwrap_or_default();
     let fingerprint = params
         .get("fp")
@@ -361,39 +330,83 @@ fn build_xray_xhttp_config(
         .cloned()
         .unwrap_or_else(|| "chrome".to_string());
 
-    if (security == "none" || security.is_empty()) && !is_private_or_loopback(server) {
+    let is_xhttp = net_type == "xhttp" || net_type == "splithttp";
+
+    if is_xhttp && security == "none" && !is_private_or_loopback(server) {
         return Err("XHTTP без TLS или Reality запрещён в Xray для публичных серверов. Укажите security=tls или security=reality.".to_string());
     }
 
-    let path = params.get("path").cloned().unwrap_or_else(|| "/".to_string());
-    let mode = params.get("mode").cloned().unwrap_or_else(|| "auto".to_string());
-    let host_header = params.get("host").cloned().unwrap_or_else(|| sni.clone());
+    let mut stream_settings = if is_xhttp {
+        let path = params.get("path").cloned().unwrap_or_else(|| "/".to_string());
+        let mode = params.get("mode").cloned().unwrap_or_else(|| "auto".to_string());
+        let host_header = params.get("host").cloned().unwrap_or_else(|| sni.clone());
 
-    let mut xhttp_settings = json!({
-        "path": path,
-        "host": host_header,
-        "mode": mode
-    });
+        let mut xhttp_settings = json!({
+            "path": path,
+            "host": host_header,
+            "mode": mode
+        });
 
-    if let Some(extra_str) = params.get("extra").filter(|s| !s.is_empty()) {
-        let extra_val: serde_json::Value = serde_json::from_str(extra_str)
-            .map_err(|e| format!("Некорректный JSON в параметре extra: {}", e))?;
-        if !extra_val.is_object() {
-            return Err("Некорректный JSON в параметре extra: ожидается JSON-объект".to_string());
+        if let Some(extra_str) = params.get("extra").filter(|s| !s.is_empty()) {
+            let extra_val: serde_json::Value = serde_json::from_str(extra_str)
+                .map_err(|e| format!("Некорректный JSON в параметре extra: {}", e))?;
+            if !extra_val.is_object() {
+                return Err("Некорректный JSON в параметре extra: ожидается JSON-объект".to_string());
+            }
+            xhttp_settings["extra"] = extra_val;
         }
-        xhttp_settings["extra"] = extra_val;
-    }
 
-    let mut stream_settings = json!({
-        "network": "xhttp",
-        "security": security,
-        "xhttpSettings": xhttp_settings
-    });
+        json!({
+            "network": "xhttp",
+            "security": security,
+            "xhttpSettings": xhttp_settings
+        })
+    } else if net_type == "grpc" {
+        let service_name = params
+            .get("serviceName")
+            .filter(|s| !s.is_empty())
+            .or_else(|| params.get("path").filter(|s| !s.is_empty()))
+            .cloned()
+            .unwrap_or_default();
+        let mut grpc_settings = json!({
+            "serviceName": service_name
+        });
+        if params.get("mode").map(|m| m.eq_ignore_ascii_case("multi")).unwrap_or(false) {
+            grpc_settings["multiMode"] = json!(true);
+        }
+        if let Some(authority) = params.get("authority").filter(|s| !s.is_empty()) {
+            grpc_settings["authority"] = json!(authority);
+        }
+
+        json!({
+            "network": "grpc",
+            "security": security,
+            "grpcSettings": grpc_settings
+        })
+    } else {
+        json!({
+            "network": "tcp",
+            "security": security
+        })
+    };
 
     if security == "reality" {
-        let pbk = params.get("pbk").cloned().unwrap_or_default();
-        let sid = params.get("sid").cloned().unwrap_or_default();
+        let pbk = params
+            .get("pbk")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if pbk.is_empty() {
+            return Err("Для security=reality требуется параметр pbk (publicKey)".to_string());
+        }
+        let sid = params
+            .get("sid")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
         let spx = params.get("spx").cloned().unwrap_or_default();
+        let pqv = params
+            .get("pqv")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
 
         let mut reality_obj = json!({
             "show": false,
@@ -404,6 +417,9 @@ fn build_xray_xhttp_config(
         });
         if !spx.is_empty() {
             reality_obj["spiderX"] = json!(spx);
+        }
+        if !pqv.is_empty() {
+            reality_obj["mldsa65Verify"] = json!(pqv);
         }
         stream_settings["realitySettings"] = reality_obj;
     } else if security == "tls" {
@@ -434,6 +450,22 @@ fn build_xray_xhttp_config(
         stream_settings["tlsSettings"] = tls_settings;
     }
 
+    let encryption = params
+        .get("encryption")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| "none".to_string());
+
+    let mut user_obj = json!({
+        "id": uuid,
+        "encryption": encryption
+    });
+    if matches!(net_type, "" | "tcp" | "raw") {
+        if let Some(flow) = params.get("flow").filter(|s| !s.is_empty()) {
+            user_obj["flow"] = json!(flow);
+        }
+    }
+
     let xray_json = json!({
         "log": {
             "loglevel": "warning"
@@ -446,7 +478,8 @@ fn build_xray_xhttp_config(
                 "protocol": "socks",
                 "settings": {
                     "auth": "noauth",
-                    "udp": true
+                    "udp": true,
+                    "ip": "127.0.0.1"
                 }
             }
         ],
@@ -459,12 +492,7 @@ fn build_xray_xhttp_config(
                         {
                             "address": server,
                             "port": port,
-                            "users": [
-                                {
-                                    "id": uuid,
-                                    "encryption": "none"
-                                }
-                            ]
+                            "users": [user_obj]
                         }
                     ]
                 },
@@ -477,45 +505,28 @@ fn build_xray_xhttp_config(
         .map_err(|e| format!("Ошибка сериализации конфига Xray: {}", e))
 }
 
-/// Парсинг Hysteria 2 (hysteria2:// или hy2://)
 fn parse_hysteria2(
     parsed: &Url,
+    server: &str,
+    params: &HashMap<String, String>,
     url_port_ranges: &[String],
-    routing_rules: Option<&RoutingRules>,
-    app_data_dir: &Path,
-) -> Result<ProxyConfig, String> {
-    let raw_server = parsed
-        .host_str()
-        .ok_or_else(|| "Адрес сервера не найден в URL".to_string())?;
-    let server = raw_server.trim_start_matches('[').trim_end_matches(']').to_string();
-
+) -> Result<Value, String> {
     let port = parsed.port().unwrap_or(443);
-
-    let params: HashMap<String, String> = parsed
-        .query_pairs()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-
-    // Пароль может быть в parsed.password(), parsed.username() или query-параметрах
-    let password = if let Some(pass) = parsed.password() {
-        if !pass.is_empty() {
-            percent_decode(pass)
-        } else {
-            percent_decode(parsed.username())
-        }
-    } else if !parsed.username().is_empty() {
-        percent_decode(parsed.username())
-    } else if let Some(pass) = params.get("password").or_else(|| params.get("auth")) {
-        pass.clone()
+    let username = percent_decode(parsed.username())?;
+    let password = if let Some(password) = parsed.password() {
+        format!("{username}:{}", percent_decode(password)?)
+    } else if !username.is_empty() {
+        username
     } else {
-        return Err("Пароль не найден в URL Hysteria 2 (ожидается hy2://password@host:port)".to_string());
+        params.get("password").or_else(|| params.get("auth")).filter(|p| !p.is_empty())
+            .cloned().ok_or("Пароль не найден в URL Hysteria 2")?
     };
 
     let sni = params
         .get("sni")
         .or_else(|| params.get("peer"))
         .cloned()
-        .unwrap_or_else(|| server.clone());
+        .unwrap_or_else(|| server.to_owned());
 
     let insecure = params
         .get("insecure")
@@ -526,10 +537,8 @@ fn parse_hysteria2(
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
 
-    if let Some(pin) = params.get("pinSHA256").or_else(|| params.get("pin_sha256")) {
-        if !pin.is_empty() {
-            log::warn!("Параметр pinSHA256 в Hysteria 2 не поддерживается sing-box и будет проигнорирован");
-        }
+    if params.keys().any(|key| key.eq_ignore_ascii_case("pinSHA256") || key.eq_ignore_ascii_case("pin_sha256")) {
+        return Err("Hysteria 2: pinSHA256 закрепляет сертификат, этот формат pin в sing-box 1.13.11 не поддерживается".into());
     }
 
     let mut tls_obj = json!({
@@ -554,7 +563,7 @@ fn parse_hysteria2(
     let mut effective_ranges = url_port_ranges.to_vec();
     if effective_ranges.is_empty() {
         if let Some(mport) = params.get("mport").or_else(|| params.get("ports")) {
-            let (_, parsed_ranges) = parse_port_ranges(mport);
+            let (_, parsed_ranges) = parse_port_ranges(mport)?;
             effective_ranges = parsed_ranges;
         }
     }
@@ -590,37 +599,14 @@ fn parse_hysteria2(
         hy2_outbound["down_mbps"] = json!(down);
     }
 
-    let singbox_config = build_singbox_config(
-        hy2_outbound,
-        &server,
-        routing_rules,
-        app_data_dir,
-        false,
-    )?;
-
-    Ok(ProxyConfig::SingBoxOnly(singbox_config))
+    Ok(hy2_outbound)
 }
 
 /// Парсинг Hysteria 1 (hysteria://)
-fn parse_hysteria1(
-    parsed: &Url,
-    routing_rules: Option<&RoutingRules>,
-    app_data_dir: &Path,
-) -> Result<ProxyConfig, String> {
-    let raw_server = parsed
-        .host_str()
-        .ok_or_else(|| "Адрес сервера не найден в URL".to_string())?;
-    let server = raw_server.trim_start_matches('[').trim_end_matches(']').to_string();
-
+fn parse_hysteria1(parsed: &Url, server: &str, params: &HashMap<String, String>) -> Result<Value, String> {
     let port = parsed.port().unwrap_or(443);
-
-    let params: HashMap<String, String> = parsed
-        .query_pairs()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-
     let auth_str = if !parsed.username().is_empty() {
-        percent_decode(parsed.username())
+        percent_decode(parsed.username())?
     } else {
         params.get("auth").cloned().unwrap_or_default()
     };
@@ -629,7 +615,7 @@ fn parse_hysteria1(
         .get("sni")
         .or_else(|| params.get("peer"))
         .cloned()
-        .unwrap_or_else(|| server.clone());
+        .unwrap_or_else(|| server.to_owned());
 
     let insecure = params
         .get("insecure")
@@ -671,15 +657,7 @@ fn parse_hysteria1(
         hy1_outbound["obfs"] = json!(obfs);
     }
 
-    let singbox_config = build_singbox_config(
-        hy1_outbound,
-        &server,
-        routing_rules,
-        app_data_dir,
-        false,
-    )?;
-
-    Ok(ProxyConfig::SingBoxOnly(singbox_config))
+    Ok(hy1_outbound)
 }
 
 /// Единый генератор полного конфига sing-box (TUN, DNS, Маршрутизация, Монитор)
@@ -722,7 +700,6 @@ fn build_singbox_config(
                 "store_rdrc": true
             },
             "clash_api": {
-                "external_controller": "127.0.0.1:9090",
                 "default_mode": "rule"
             }
         },
@@ -838,139 +815,8 @@ fn build_singbox_config(
         }));
     }
 
-    let mut final_route = "proxy";
-    let inside_path = app_data_dir.join("inside.json");
-    let outside_path = app_data_dir.join("outside.json");
-
-    let mut rule_sets = vec![];
-
-    // Исключения перед блокировкой рекламы
-    route_rules.push(json!({
-        "domain_keyword": ["yandex", "metrika", "yastatic"],
-        "outbound": "direct"
-    }));
-
-    // Блокировка рекламы
-    rule_sets.push(json!({
-        "tag": "geosite-category-ads-all",
-        "type": "remote",
-        "format": "binary",
-        "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
-        "download_detour": "proxy"
-    }));
-    route_rules.push(json!({
-        "rule_set": ["geosite-category-ads-all"],
-        "action": "reject"
-    }));
-
-    // outside-pack (прямой доступ)
-    if outside_path.exists() {
-        let p_str = outside_path.to_string_lossy().replace('\\', "/");
-        rule_sets.push(json!({
-            "tag": "outside-pack",
-            "type": "local",
-            "format": "source",
-            "path": p_str
-        }));
-        route_rules.push(json!({
-            "rule_set": ["outside-pack"],
-            "outbound": "direct"
-        }));
-    }
-
-    if let Some(rules) = routing_rules {
-        if rules.routing_mode == RoutingMode::Rule {
-            final_route = "direct";
-
-            if !rules.domains.is_empty() {
-                route_rules.push(json!({
-                    "domain_suffix": rules.domains,
-                    "outbound": "proxy"
-                }));
-            }
-
-            if !rules.geo_rules.is_empty() {
-                let mut proxy_tags = vec![];
-
-                for geo_rule in &rules.geo_rules {
-                    if geo_rule == "russia_pack" {
-                        if inside_path.exists() {
-                            let p_str = inside_path.to_string_lossy().replace('\\', "/");
-                            rule_sets.push(json!({
-                                "tag": "inside-pack",
-                                "type": "local",
-                                "format": "source",
-                                "path": p_str
-                            }));
-                            proxy_tags.push("inside-pack".to_string());
-                        }
-                        continue;
-                    }
-
-                    if geo_rule == "telegram_combo" {
-                        let url_domain = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-telegram.srs";
-                        rule_sets.push(json!({
-                            "tag": "geosite-telegram",
-                            "type": "remote",
-                            "format": "binary",
-                            "url": url_domain,
-                            "download_detour": "proxy"
-                        }));
-                        proxy_tags.push("geosite-telegram".to_string());
-                        route_rules.push(json!({
-                            "process_name": ["telegram.exe", "Telegram.exe", "tg.exe", "tdata.exe"],
-                            "outbound": "proxy"
-                        }));
-                        continue;
-                    }
-
-                    if geo_rule == "discord_combo" {
-                        let url_domain = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-discord.srs";
-                        rule_sets.push(json!({
-                            "tag": "geosite-discord",
-                            "type": "remote",
-                            "format": "binary",
-                            "url": url_domain,
-                            "download_detour": "proxy"
-                        }));
-                        proxy_tags.push("geosite-discord".to_string());
-                        route_rules.push(json!({
-                            "process_name": ["discord.exe", "Discord.exe", "Update.exe"],
-                            "outbound": "proxy"
-                        }));
-                        continue;
-                    }
-
-                    let tag = geo_rule.replace(":", "-");
-                    proxy_tags.push(tag.clone());
-
-                    let url = if geo_rule.starts_with("geosite:") {
-                        let name = geo_rule.strip_prefix("geosite:").unwrap();
-                        format!("https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-{}.srs", name)
-                    } else if geo_rule.starts_with("geoip:") {
-                        let name = geo_rule.strip_prefix("geoip:").unwrap();
-                        format!("https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-{}.srs", name)
-                    } else {
-                        continue;
-                    };
-
-                    rule_sets.push(json!({
-                        "tag": tag,
-                        "type": "remote",
-                        "format": "binary",
-                        "url": url,
-                        "download_detour": "proxy"
-                    }));
-                }
-                if !proxy_tags.is_empty() {
-                    route_rules.push(json!({
-                        "rule_set": proxy_tags,
-                        "outbound": "proxy"
-                    }));
-                }
-            }
-        }
-    }
+    let (rule_sets, final_route) = crate::rule_sets::apply(&mut route_rules, routing_rules, app_data_dir)?;
+    let rule_sets = rule_sets.values();
 
     let mut route_obj = json!({
         "auto_detect_interface": true,
@@ -985,8 +831,6 @@ fn build_singbox_config(
     }
 
     config["route"] = route_obj;
-
-    let _ = is_xray_chained; // сохраняем для будущих кастомизаций
 
     serde_json::to_string_pretty(&config)
         .map_err(|e| format!("Ошибка сериализации JSON sing-box: {}", e))
@@ -1060,11 +904,19 @@ mod tests {
         let app_dir = Path::new("");
         let result = parse_proxy_url(TEST_VLESS_URL, None, &app_dir, 10808);
         assert!(result.is_ok());
-        if let Ok(ProxyConfig::SingBoxOnly(json_str)) = result {
-            assert!(json_str.contains("192.168.1.1"));
-            assert!(json_str.contains("xtls-rprx-vision"));
+        if let Ok(ProxyConfig::XrayChained { xray_config, singbox_config }) = result {
+            assert!(xray_config.contains("192.168.1.1"));
+            assert!(xray_config.contains("xtls-rprx-vision"));
+            assert!(xray_config.contains("\"reality\""));
+            assert!(xray_config.contains("\"spiderX\""));
+            assert!(xray_config.contains("\"network\": \"tcp\""));
+            assert!(validate_with_xray(&xray_config), "Конфиг Xray для VLESS Reality должен проходить xray -test");
+
+            assert!(singbox_config.contains("\"type\": \"socks\""));
+            assert!(singbox_config.contains("192.168.1.1/32"));
+            assert!(validate_with_singbox(&singbox_config), "Конфиг sing-box (chained) должен проходить sing-box check");
         } else {
-            panic!("Ожидался SingBoxOnly для стандартного VLESS");
+            panic!("Ожидался XrayChained для VLESS + Reality");
         }
     }
 
@@ -1158,9 +1010,13 @@ mod tests {
             ?security=reality&pbk=testPublicKey123456789012345678901234567890&sni=cloudflare.com#Ipv6Node";
         let result = parse_proxy_url(url, None, &app_dir, 10808);
         assert!(result.is_ok());
-        if let Ok(ProxyConfig::SingBoxOnly(cfg)) = result {
-            assert!(cfg.contains("2606:4700:4700::1111/128"));
-            assert!(validate_with_singbox(&cfg));
+        if let Ok(ProxyConfig::XrayChained { xray_config, singbox_config }) = result {
+            assert!(singbox_config.contains("2606:4700:4700::1111/128"));
+            assert!(xray_config.contains("2606:4700:4700::1111"));
+            assert!(validate_with_xray(&xray_config));
+            assert!(validate_with_singbox(&singbox_config));
+        } else {
+            panic!("Ожидался XrayChained для IPv6 VLESS + Reality");
         }
     }
 
@@ -1244,26 +1100,71 @@ mod tests {
 
         let result = parse_proxy_url(TEST_VLESS_URL, Some(&rules), &app_dir, 10808);
         assert!(result.is_ok());
-        if let Ok(ProxyConfig::SingBoxOnly(json_str)) = result {
-            assert!(json_str.contains("custom.domain.com"));
-            assert!(json_str.contains("customapp.exe"));
-            assert!(json_str.contains("telegram.exe"));
-            assert!(json_str.contains("discord.exe"));
-            assert!(validate_with_singbox(&json_str));
+        if let Ok(ProxyConfig::XrayChained { xray_config, singbox_config }) = result {
+            assert!(singbox_config.contains("custom.domain.com"));
+            assert!(singbox_config.contains("customapp.exe"));
+            assert!(singbox_config.contains("telegram.exe"));
+            assert!(singbox_config.contains("discord.exe"));
+            assert!(validate_with_xray(&xray_config));
+            assert!(validate_with_singbox(&singbox_config));
+        } else {
+            panic!("Ожидался XrayChained для VLESS Reality с правилами маршрутизации");
         }
     }
 
     #[test]
-    fn test_hy2_pin_sha256_does_not_break_singbox() {
-        let app_dir = Path::new("");
-        let url = "hy2://pass@1.2.3.4:443?insecure=1&pinSHA256=abcdef123456#PinTest";
-        let result = parse_proxy_url(url, None, &app_dir, 10808);
-        assert!(result.is_ok());
-        if let Ok(ProxyConfig::SingBoxOnly(json_str)) = result {
-            assert!(!json_str.contains("certificate_pin"));
-            assert!(validate_with_singbox(&json_str), "pinSHA256 не должен ронять sing-box");
-        } else {
-            panic!("Ожидался SingBoxOnly для Hysteria 2");
+    fn test_session_config_deduplicates_presets_and_manual_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("geo-v1.13");
+        std::fs::create_dir(&cache).unwrap();
+        let source = dir.path().join("fixture.json");
+        std::fs::write(&source, r#"{"version":1,"rules":[{"domain_suffix":["example.com"]}]}"#).unwrap();
+        let core = Path::new("binaries/sing-box.exe");
+        for tag in ["geosite-telegram", "geosite-discord", "geosite-category-ads-all"] {
+            assert!(std::process::Command::new(core)
+                .args(["rule-set", "compile", "--output"]).arg(cache.join(format!("{tag}.srs"))
+                ).arg(&source).status().unwrap().success());
+        }
+        crate::russia_pack::ensure_base(dir.path()).unwrap();
+        let rules = RoutingRules {
+            geo_rules: ["telegram_combo", "geosite:telegram", "discord_combo", "geosite:discord",
+                "geosite:category-ads-all", "russia_pack"].into_iter().map(str::to_owned).collect(),
+            ..RoutingRules::default()
+        };
+        let generated = vless_url_to_singbox_config(TEST_VLESS_URL, Some(&rules), dir.path()).unwrap();
+        let config: Value = serde_json::from_str(&generated).unwrap();
+        for tag in ["geosite-telegram", "geosite-discord", "geosite-category-ads-all"] {
+            assert_eq!(config["route"]["rule_set"].as_array().unwrap().iter()
+                .filter(|rule| rule["tag"] == tag).count(), 1);
+        }
+        let config = crate::singbox::configure_session(config, "vlessok-tun-test", "127.0.0.1:19090",
+            "fixture", 19053);
+        assert!(validate_with_singbox(&config.to_string()));
+    }
+
+    #[test]
+    fn test_hy2_pin_is_rejected_at_import() {
+        let url = "hy2://pass@1.2.3.4:443?insecure=1&pinSHA256=abcdef123456";
+        assert!(validate_profile(url).unwrap_err().contains("pinSHA256"));
+    }
+
+    #[test]
+    fn test_hy2_preserves_auth_and_rejects_bad_ports() {
+        for url in [
+            "hy2://de%3Amo:fix%40ture@203.0.113.1",
+            "hysteria2://de%3Amo%3Afix%40ture@203.0.113.1",
+        ] {
+            let profile = parse_profile(url, 10808).unwrap();
+            assert_eq!(profile.outbound["password"], "de:mo:fix@ture");
+        }
+        for url in [
+            "hy2://pass@203.0.113.1:443,0",
+            "hy2://pass@203.0.113.1:443,",
+            "hy2://pass@203.0.113.1?mport=443,65536",
+            "hy2://pass@203.0.113.1?mport=443,6000-5000",
+            "hy2://invalid%FF@203.0.113.1",
+        ] {
+            assert!(validate_profile(url).is_err(), "{url}");
         }
     }
 
@@ -1352,6 +1253,78 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_vless_reality_without_type_and_without_flow() {
+        let app_dir = Path::new("");
+        let url = "vless://550e8400-e29b-41d4-a716-446655440000@203.0.113.10:443\
+            ?security=reality&encryption=none&pbk=m_mns0ruOahUd76-Lw4Tce_LXZ-mESpYpj0l2Hsa0AE\
+            &fp=chrome&sni=www.microsoft.com&sid=a8c1452a1f5099b2#vless-reality";
+        let result = parse_proxy_url(url, None, &app_dir, 10811).unwrap();
+        if let ProxyConfig::XrayChained { xray_config, singbox_config } = result {
+            let v: serde_json::Value = serde_json::from_str(&xray_config).unwrap();
+            let stream = &v["outbounds"][0]["streamSettings"];
+            assert_eq!(stream["network"], "tcp");
+            assert_eq!(stream["security"], "reality");
+            assert_eq!(stream["realitySettings"]["publicKey"], "m_mns0ruOahUd76-Lw4Tce_LXZ-mESpYpj0l2Hsa0AE");
+            assert_eq!(stream["realitySettings"]["shortId"], "a8c1452a1f5099b2");
+            assert_eq!(stream["realitySettings"]["serverName"], "www.microsoft.com");
+            assert_eq!(stream["realitySettings"]["fingerprint"], "chrome");
+            let user = &v["outbounds"][0]["settings"]["vnext"][0]["users"][0];
+            assert!(user.get("flow").is_none(), "flow не должен добавляться если отсутствует в URL");
+            assert!(validate_with_xray(&xray_config));
+            assert!(validate_with_singbox(&singbox_config));
+        } else {
+            panic!("Ожидался XrayChained");
+        }
+    }
+
+    #[test]
+    fn test_vless_grpc_reality_uses_xray() {
+        let app_dir = Path::new("");
+        let url = "vless://550e8400-e29b-41d4-a716-446655440000@203.0.113.11:443\
+            ?type=grpc&security=reality&serviceName=mygrpc&mode=multi&authority=auth.example.com\
+            &pbk=m_mns0ruOahUd76-Lw4Tce_LXZ-mESpYpj0l2Hsa0AE&sni=www.microsoft.com&sid=abcdef12\
+            &flow=xtls-rprx-vision#GrpcReality";
+        let result = parse_proxy_url(url, None, &app_dir, 10812).unwrap();
+        if let ProxyConfig::XrayChained { xray_config, singbox_config } = result {
+            let v: serde_json::Value = serde_json::from_str(&xray_config).unwrap();
+            let stream = &v["outbounds"][0]["streamSettings"];
+            assert_eq!(stream["network"], "grpc");
+            assert_eq!(stream["grpcSettings"]["serviceName"], "mygrpc");
+            assert_eq!(stream["grpcSettings"]["multiMode"], true);
+            assert_eq!(stream["grpcSettings"]["authority"], "auth.example.com");
+            let user = &v["outbounds"][0]["settings"]["vnext"][0]["users"][0];
+            assert!(user.get("flow").is_none(), "flow не должен ставиться для grpc транспорта");
+            assert!(validate_with_xray(&xray_config));
+            assert!(validate_with_singbox(&singbox_config));
+        } else {
+            panic!("Ожидался XrayChained для VLESS gRPC Reality");
+        }
+    }
+
+    #[test]
+    fn test_vless_reality_missing_pbk_returns_error() {
+        let app_dir = Path::new("");
+        let url = "vless://550e8400-e29b-41d4-a716-446655440000@203.0.113.10:443\
+            ?security=reality&sni=www.microsoft.com#NoPbk";
+        let result = parse_proxy_url(url, None, &app_dir, 10813);
+        assert!(result.is_err(), "Отсутствие pbk при security=reality должно возвращать ошибку");
+    }
+
+    #[test]
+    fn test_vless_tls_tcp_stays_singbox_only() {
+        let app_dir = Path::new("");
+        let url = "vless://550e8400-e29b-41d4-a716-446655440000@vpn.example.com:443\
+            ?type=tcp&security=tls&sni=vpn.example.com#TlsTcp";
+        let result = parse_proxy_url(url, None, &app_dir, 10814).unwrap();
+        if let ProxyConfig::SingBoxOnly(cfg) = result {
+            assert!(cfg.contains("\"type\": \"vless\""));
+            assert!(validate_with_singbox(&cfg));
+        } else {
+            panic!("Обычный VLESS + TLS должен оставаться на SingBoxOnly");
+        }
+    }
+
     fn validate_with_singbox(json_content: &str) -> bool {
         let bin_candidates = [
             Path::new("binaries").join("sing-box.exe"),
@@ -1361,7 +1334,7 @@ mod tests {
         let bin = bin_candidates.into_iter().find(|p| p.exists());
         let bin_path = match bin {
             Some(b) => b,
-            None => return true,
+            None => { eprintln!("Бинарник ядра для проверки конфига отсутствует"); return false; }
         };
 
         static SB_CTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1407,7 +1380,7 @@ mod tests {
         let bin = bin_candidates.into_iter().find(|p| p.exists());
         let bin_path = match bin {
             Some(b) => b,
-            None => return true,
+            None => { eprintln!("Бинарник ядра для проверки конфига отсутствует"); return false; }
         };
 
         static XR_CTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

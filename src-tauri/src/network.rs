@@ -1,0 +1,265 @@
+use serde::{Deserialize, Serialize};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+enum DnsSetting {
+    SmartNameResolution,
+    ParallelQueries,
+}
+
+impl DnsSetting {
+    fn registry_value(self) -> (&'static str, &'static str) {
+        match self {
+            Self::SmartNameResolution => (
+                "SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient",
+                "DisableSmartNameResolution",
+            ),
+            Self::ParallelQueries => (
+                "SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters",
+                "DisableParallelAandAAAA",
+            ),
+        }
+    }
+
+    fn run(self, action: &str) -> Result<String, String> {
+        let (key, name) = self.registry_value();
+        powershell(
+            name,
+            r#"
+            $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+            $action = $env:VLESSOK_DNS_ACTION
+            $key = $hive.OpenSubKey($env:VLESSOK_DNS_KEY, $action -ne 'inspect')
+            $name = $env:VLESSOK_DNS_NAME
+            if ($null -eq $key) {
+                if ($action -eq 'apply') { throw 'Registry key disappeared' }
+                return
+            }
+            try {
+                $exists = $key.GetValueNames() -contains $name
+                if ($action -eq 'inspect') {
+                    if (!$exists) { 'absent' }
+                } elseif ($action -eq 'apply') {
+                    if ($exists) { 'configured'; return }
+                    $key.SetValue($name, 1, 'DWord')
+                    if ($key.GetValueKind($name) -ne 'DWord' -or $key.GetValue($name) -ne 1) {
+                        throw 'New value could not be verified'
+                    }
+                } elseif ($exists -and $key.GetValueKind($name) -eq 'DWord' -and $key.GetValue($name) -eq 1) {
+                    $key.DeleteValue($name)
+                    if ($key.GetValueNames() -contains $name) { throw 'Restoration could not be verified' }
+                }
+            } finally { $key.Dispose(); $hive.Dispose() }
+            "#,
+            &[
+                ("VLESSOK_DNS_KEY", key),
+                ("VLESSOK_DNS_NAME", name),
+                ("VLESSOK_DNS_ACTION", action),
+            ],
+        )
+    }
+}
+
+pub struct Network {
+    journal: PathBuf,
+    _lock: File,
+}
+
+impl Network {
+    pub fn open(dir: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("Каталог данных: {e}"))?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("network.lock"))
+            .map_err(|e| format!("Блокировка сетевой сессии: {e}"))?;
+        lock.try_lock()
+            .map_err(|e| format!("Блокировка сетевой сессии: {e}"))?;
+        Ok(Self {
+            journal: dir.join("dns-restore.json"),
+            _lock: lock,
+        })
+    }
+
+    pub fn apply_dns_leak_fix(&self) -> Result<(), String> {
+        for setting in [DnsSetting::SmartNameResolution, DnsSetting::ParallelQueries] {
+            if setting.run("inspect")? != "absent" {
+                continue;
+            }
+            // Write intent before touching Windows so a crash can be recovered on the next launch.
+            let mut pending = self.pending()?;
+            pending.push(setting);
+            self.save_pending(&pending)?;
+            if setting.run("apply")? == "configured" {
+                pending.pop();
+                self.save_pending(&pending)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn restore_dns(&self) -> Result<(), String> {
+        let pending = self.pending()?;
+        let mut errors = Vec::new();
+        let mut retry = Vec::new();
+        for setting in pending.into_iter().rev() {
+            if let Err(error) = setting.run("restore") {
+                errors.push(error);
+                retry.push(setting);
+            }
+        }
+        if let Err(error) = self.save_pending(&retry) {
+            errors.push(error);
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
+        }
+    }
+
+    fn pending(&self) -> Result<Vec<DnsSetting>, String> {
+        match std::fs::read(&self.journal) {
+            Ok(data) => {
+                serde_json::from_slice(&data).map_err(|e| format!("Журнал восстановления DNS: {e}"))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(format!("Чтение журнала восстановления DNS: {e}")),
+        }
+    }
+
+    fn save_pending(&self, pending: &[DnsSetting]) -> Result<(), String> {
+        let save = || -> std::io::Result<()> {
+            if pending.is_empty() {
+                return match std::fs::remove_file(&self.journal) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    result => result,
+                };
+            }
+            let mut file = tempfile::NamedTempFile::new_in(self.journal.parent().unwrap())?;
+            file.write_all(&serde_json::to_vec(pending)?)?;
+            file.as_file().sync_all()?;
+            file.persist(&self.journal)?;
+            Ok(())
+        };
+        save().map_err(|e| format!("Запись журнала восстановления DNS: {e}"))
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct TunAdapter {
+    interface_guid: String,
+    #[serde(rename = "PnPDeviceID")]
+    pnp_device_id: Option<String>,
+}
+
+pub fn tun_adapter(name: &str) -> Result<Option<TunAdapter>, String> {
+    let adapter = powershell(
+        "Проверка TUN",
+        r#"
+        $adapter = Get-NetAdapter -IncludeHidden | Where-Object Name -eq $env:VLESSOK_TUN_NAME
+        if ($adapter) {
+            $adapter | Select-Object @{n='InterfaceGuid';e={[string]$_.InterfaceGuid}}, PnPDeviceID |
+                ConvertTo-Json -Compress
+        }
+        "#,
+        &[("VLESSOK_TUN_NAME", name)],
+    )?;
+    if adapter.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(&adapter)
+        .map(Some)
+        .map_err(|e| format!("Идентификатор TUN: {e}"))
+}
+
+pub fn release_tun(name: &str, owned: Option<&TunAdapter>) -> Result<(), String> {
+    let Some(current) = tun_adapter(name)? else {
+        return Ok(());
+    };
+    let device = owned
+        .filter(|owned| owned.interface_guid == current.interface_guid)
+        .and_then(|owned| owned.pnp_device_id.as_ref())
+        .filter(|device| current.pnp_device_id.as_ref() == Some(device));
+    if let Some(device) = device {
+        powershell(
+            "Освобождение TUN",
+            "& \"$env:SystemRoot\\System32\\pnputil.exe\" /remove-device $env:VLESSOK_TUN_DEVICE | Out-Null; if ($LASTEXITCODE -ne 0) { throw \"PnPUtil exit $LASTEXITCODE\" }",
+            &[("VLESSOK_TUN_DEVICE", device)],
+        )?;
+        if tun_adapter(name)?.is_none() {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "Проверка очистки TUN: адаптер {name} ещё присутствует"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_windows_adapter_identity() {
+        let json = r#"{"InterfaceGuid":"fixture","PnPDeviceID":"ROOT\\NET\\0001"}"#;
+        let adapter: TunAdapter = serde_json::from_str(json).unwrap();
+        assert_eq!(adapter.interface_guid, "fixture");
+        assert_eq!(adapter.pnp_device_id.as_deref(), Some(r"ROOT\NET\0001"));
+    }
+}
+
+pub fn flush_dns() -> Result<(), String> {
+    powershell("Очистка DNS-кэша", "Clear-DnsClientCache", &[]).map(|_| ())
+}
+
+fn powershell(step: &str, script: &str, env: &[(&str, &str)]) -> Result<String, String> {
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {script}"
+    );
+    let system_root = std::env::var_os("SystemRoot").ok_or("Каталог Windows не определён")?;
+    let mut command = std::process::Command::new(
+        PathBuf::from(system_root).join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child = command
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .envs(env.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{step}: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while child
+        .try_wait()
+        .map_err(|e| format!("{step}: {e}"))?
+        .is_none()
+    {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{step}: PowerShell не завершился за 20 с"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("{step}: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{step}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
