@@ -14,6 +14,7 @@ use tauri::{AppHandle, Emitter};
 
 const START_CANCELLED: &str = "Подключение отменено";
 const HEALTH_INTERVAL: Duration = Duration::from_secs(10);
+const TUN_NAME: &str = "vlessok-tun";
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,9 +47,9 @@ struct Diagnostic {
 }
 
 #[derive(Clone)]
-struct Controller {
-    address: SocketAddr,
-    secret: String,
+enum Monitor {
+    ClashApi { address: SocketAddr, secret: String },
+    XrayEvents(xray::ConnectionLog),
 }
 
 #[derive(Serialize)]
@@ -59,7 +60,7 @@ pub struct Connections {
 
 struct Shared {
     status: Status,
-    controller: Option<Controller>,
+    monitor: Option<Monitor>,
     diagnostics: VecDeque<Diagnostic>,
     mode: Option<RoutingMode>,
 }
@@ -90,7 +91,7 @@ impl SessionService {
                 stage: "idle",
                 detail: String::new(),
             },
-            controller: None,
+            monitor: None,
             diagnostics: VecDeque::new(),
             mode: None,
         }));
@@ -156,38 +157,45 @@ impl SessionService {
     }
 
     pub fn connections(&self) -> Result<Connections, String> {
-        let (id, controller) = {
+        let (id, monitor) = {
             let shared = self.shared.lock().unwrap();
             (
                 shared.status.session_id,
                 shared
-                    .controller
+                    .monitor
                     .clone()
                     .ok_or("Контроллер сессии недоступен")?,
             )
         };
-        let url = format!("http://{}/connections", controller.address);
-        let agent = ureq::AgentBuilder::new()
-            .try_proxy_from_env(false)
-            .redirects(0)
-            .timeout(Duration::from_secs(2))
-            .build();
-        let response = agent
-            .get(&url)
-            .set("Authorization", &format!("Bearer {}", controller.secret))
-            .call()
-            .map_err(|e| format!("Контроллер сессии: {e}"))?;
-        let data: serde_json::Value = serde_json::from_reader(response.into_reader())
-            .map_err(|e| format!("Ответ контроллера: {e}"))?;
-        let shared = self.shared.lock().unwrap();
-        if shared.status.session_id != id || shared.controller.is_none() {
-            return Err("Сессия сменилась во время запроса".into());
-        }
-        let connections = data
-            .get("connections")
-            .filter(|value| value.is_array())
-            .ok_or("Контроллер вернул неверный формат соединений")?
-            .clone();
+        let connections = match monitor {
+            Monitor::ClashApi { address, secret } => {
+                let url = format!("http://{address}/connections");
+                let agent = ureq::AgentBuilder::new()
+                    .try_proxy_from_env(false)
+                    .redirects(0)
+                    .timeout(Duration::from_secs(2))
+                    .build();
+                let response = agent
+                    .get(&url)
+                    .set("Authorization", &format!("Bearer {secret}"))
+                    .call()
+                    .map_err(|e| format!("Контроллер сессии: {e}"))?;
+                let data: serde_json::Value = serde_json::from_reader(response.into_reader())
+                    .map_err(|e| format!("Ответ контроллера: {e}"))?;
+                let shared = self.shared.lock().unwrap();
+                if shared.status.session_id != id || shared.monitor.is_none() {
+                    return Err("Сессия сменилась во время запроса".into());
+                }
+                data.get("connections")
+                    .filter(|value| value.is_array())
+                    .ok_or("Контроллер вернул неверный формат соединений")?
+                    .clone()
+            }
+            Monitor::XrayEvents(events) => {
+                let list: Vec<serde_json::Value> = events.lock().unwrap().iter().cloned().collect();
+                serde_json::Value::Array(list)
+            }
+        };
         Ok(Connections {
             session_id: id,
             connections,
@@ -220,8 +228,8 @@ struct Attempt {
     url: String,
     rules: RoutingRules,
     epoch: u64,
-    singbox: Option<CoreProcess>,
-    xray: Option<CoreProcess>,
+    core: Option<CoreProcess>,
+    core_name: &'static str,
     signals: Signals,
     tun: Option<(String, Option<TunAdapter>)>,
     probe: Option<DnsProbe>,
@@ -239,6 +247,11 @@ impl Worker {
     fn run(mut self, requests: mpsc::Receiver<Request>) {
         if let Err(error) = self.network().and_then(Network::restore_dns) {
             self.publish(0, Phase::Failed, "dns_restore", error);
+        }
+        match network::cleanup_stale_tuns() {
+            Ok(count) if count > 0 => log::info!("Удалено устаревших TUN-адаптеров: {count}"),
+            Ok(_) => {}
+            Err(error) => log::warn!("Очистка устаревших TUN-адаптеров: {error}"),
         }
         loop {
             match requests.recv_timeout(Duration::from_millis(300)) {
@@ -310,6 +323,10 @@ impl Worker {
         else {
             return;
         };
+        if active.core_name == "Xray" {
+            self.start(active.url.clone(), rules, epoch, false);
+            return;
+        }
         match crate::rule_sets::missing(&self.dir, &rules) {
             Ok((required, _)) if required.is_empty() => {
                 self.start(active.url.clone(), rules, epoch, false)
@@ -365,79 +382,83 @@ impl Worker {
         let network = self.network()?;
         network.restore_dns()?;
         crate::russia_pack::ensure_base(&self.dir)?;
-        let (required, optional) = crate::rule_sets::missing(&self.dir, &attempt.rules)?;
-        if !required.is_empty() {
-            crate::rule_sets::update(&self.dir, &attempt.rules);
-            return Err(format!("Обязательные списки ещё недоступны: {}. Проверьте доступ к источнику и повторите подключение.", required.join(", ")));
+        let parsed = config::parse_proxy_url(&attempt.url, Some(&attempt.rules), &self.dir)?;
+        if matches!(parsed, ProxyConfig::SingBox(_)) {
+            let (required, optional) = crate::rule_sets::missing(&self.dir, &attempt.rules)?;
+            if !required.is_empty() {
+                crate::rule_sets::update(&self.dir, &attempt.rules);
+                return Err(format!("Обязательные списки ещё недоступны: {}. Проверьте доступ к источнику и повторите подключение.", required.join(", ")));
+            }
+            if !optional.is_empty() {
+                self.publish(
+                    id,
+                    Phase::Starting,
+                    "optional_rule_sets",
+                    format!(
+                        "Дополнительные списки ещё недоступны: {}",
+                        optional.join(", ")
+                    ),
+                );
+            }
         }
-        if !optional.is_empty() {
-            self.publish(
-                id,
-                Phase::Starting,
-                "optional_rule_sets",
-                format!(
-                    "Дополнительные списки ещё недоступны: {}",
-                    optional.join(", ")
-                ),
-            );
+        cancelled(&self.epoch, attempt.epoch)?;
+        if network::tun_adapter(TUN_NAME)?.is_some() {
+            let _ = network::cleanup_stale_tuns();
+            if network::tun_adapter(TUN_NAME)?.is_some() {
+                return Err("Имя TUN уже занято".into());
+            }
         }
         let mut entropy = [0u8; 32];
         getrandom::fill(&mut entropy).map_err(|e| format!("Случайный идентификатор: {e}"))?;
         let secret: String = entropy.iter().map(|byte| format!("{byte:02x}")).collect();
-        let tun_name = format!("vlessok-tun-{}", &secret[..12]);
-        let socks_socket =
-            TcpListener::bind("127.0.0.1:0").map_err(|e| format!("SOCKS-порт: {e}"))?;
-        let socks = socks_socket.local_addr().map_err(|e| e.to_string())?;
-        let parsed =
-            config::parse_proxy_url(&attempt.url, Some(&attempt.rules), &self.dir, socks.port())?;
-        let singbox_json = match parsed {
-            ProxyConfig::SingBoxOnly(config) => config,
-            ProxyConfig::XrayChained {
-                xray_config,
-                singbox_config,
-            } => {
-                self.publish(id, Phase::Starting, "xray_socks", String::new());
-                let signals = Signals::default();
-                drop(socks_socket);
-                attempt.xray = Some(xray::spawn(&xray_config, id, signals.clone())?);
-                wait_for_core(
-                    attempt.xray.as_mut().unwrap(),
-                    &signals,
-                    &self.epoch,
-                    attempt.epoch,
-                    Duration::from_secs(5),
-                    || xray::socks_ready(socks),
-                )
-                .map_err(|error| with_stage("Готовность SOCKS Xray", error))?;
-                singbox_config
-            }
-        };
-        cancelled(&self.epoch, attempt.epoch)?;
-        self.publish(id, Phase::Starting, "singbox_tun", String::new());
-        if network::tun_adapter(&tun_name)?.is_some() {
-            return Err("Имя TUN уже занято".into());
-        }
-        let controller =
-            TcpListener::bind("127.0.0.1:0").map_err(|e| format!("Порт контроллера: {e}"))?;
-        let address = controller.local_addr().map_err(|e| e.to_string())?;
         let dns_socket =
             UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("Порт проверки DNS: {e}"))?;
         let dns_address = dns_socket.local_addr().map_err(|e| e.to_string())?;
         let probe = DnsProbe::new(dns_address, u16::from_be_bytes([entropy[12], entropy[13]]))?;
-        let config =
-            serde_json::from_str(&singbox_json).map_err(|e| format!("Конфиг sing-box: {e}"))?;
-        drop(controller);
-        drop(dns_socket);
-        attempt.singbox = Some(singbox::spawn(
-            config,
-            id,
-            &tun_name,
-            &address.to_string(),
-            &secret,
-            dns_address.port(),
-            attempt.signals.clone(),
-        )?);
-        attempt.tun = Some((tun_name.clone(), None));
+
+        let monitor = match parsed {
+            ProxyConfig::SingBox(singbox_json) => {
+                self.publish(id, Phase::Starting, "singbox_tun", String::new());
+                let controller = TcpListener::bind("127.0.0.1:0")
+                    .map_err(|e| format!("Порт контроллера: {e}"))?;
+                let address = controller.local_addr().map_err(|e| e.to_string())?;
+                let config = serde_json::from_str(&singbox_json)
+                    .map_err(|e| format!("Конфиг sing-box: {e}"))?;
+                drop(controller);
+                drop(dns_socket);
+                attempt.core_name = "sing-box";
+                attempt.core = Some(singbox::spawn(
+                    config,
+                    id,
+                    TUN_NAME,
+                    &address.to_string(),
+                    &secret,
+                    dns_address.port(),
+                    attempt.signals.clone(),
+                )?);
+                Monitor::ClashApi { address, secret }
+            }
+            ProxyConfig::Xray(xray_json) => {
+                self.publish(id, Phase::Starting, "xray_tun", String::new());
+                let config =
+                    serde_json::from_str(&xray_json).map_err(|e| format!("Конфиг Xray: {e}"))?;
+                drop(dns_socket);
+                let connections = xray::ConnectionLog::default();
+                attempt.core_name = "Xray";
+                attempt.core = Some(xray::spawn(
+                    config,
+                    id,
+                    TUN_NAME,
+                    dns_address.port(),
+                    probe.domain(),
+                    attempt.signals.clone(),
+                    connections.clone(),
+                )?);
+                Monitor::XrayEvents(connections)
+            }
+        };
+
+        attempt.tun = Some((TUN_NAME.into(), None));
         attempt.activate_tun(&self.epoch, network::tun_adapter, || {
             self.publish(id, Phase::Starting, "dns_apply", String::new());
             network
@@ -449,7 +470,7 @@ impl Worker {
         attempt.route_generation = signals.route_generation;
         attempt.last_tick = chrono::Utc::now();
         attempt.operational = true;
-        self.shared.lock().unwrap().controller = Some(Controller { address, secret });
+        self.shared.lock().unwrap().monitor = Some(monitor);
         Ok(())
     }
 
@@ -465,6 +486,9 @@ impl Worker {
             self.active = None;
         }
         if reset && self.network.is_ok() {
+            if let Err(error) = network::cleanup_stale_tuns() {
+                log::warn!("Очистка устаревших TUN-адаптеров: {error}");
+            }
             if let Err(error) = network::flush_dns() {
                 result = match result {
                     Ok(()) => Err(error),
@@ -576,7 +600,7 @@ impl Worker {
         };
         shared.status = status.clone();
         if matches!(phase, Phase::Stopping | Phase::Disconnected | Phase::Failed) {
-            shared.controller = None;
+            shared.monitor = None;
         }
         drop(shared);
         let level = match phase {
@@ -601,8 +625,8 @@ impl Attempt {
             url,
             rules,
             epoch,
-            singbox: None,
-            xray: None,
+            core: None,
+            core_name: "sing-box",
             signals: Signals::default(),
             tun: None,
             probe: None,
@@ -624,17 +648,24 @@ impl Attempt {
         apply_dns: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         wait_for_core(
-            self.singbox.as_mut().unwrap(),
+            self.core.as_mut().unwrap(),
             &self.signals,
             epoch,
             self.epoch,
             Duration::from_secs(30),
             || true,
         )
-        .map_err(|error| with_stage("Готовность TUN sing-box", error))?;
-        log::info!("[session={}] sing-box сообщил о готовности TUN", self.id);
+        .map_err(|error| with_stage(&format!("Готовность TUN {}", self.core_name), error))?;
+        log::info!(
+            "[session={}] {} сообщил о готовности TUN",
+            self.id,
+            self.core_name
+        );
         let (name, owned) = self.tun.as_mut().unwrap();
-        *owned = Some(verify(name)?.ok_or("sing-box готов, но интерфейс TUN отсутствует")?);
+        *owned = Some(
+            verify(name)?
+                .ok_or_else(|| format!("{} готов, но интерфейс TUN отсутствует", self.core_name))?,
+        );
         self.check_cores()?;
         cancelled(epoch, self.epoch)?;
         self.restore_dns = true;
@@ -644,10 +675,7 @@ impl Attempt {
     }
 
     fn check_cores(&mut self) -> Result<(), String> {
-        if let Some(core) = &mut self.xray {
-            core.check_running()?;
-        }
-        if let Some(core) = &mut self.singbox {
+        if let Some(core) = &mut self.core {
             if let Err(error) = core.check_running() {
                 return Err(self.signals.lock().unwrap().fatal.clone().unwrap_or(error));
             }
@@ -664,16 +692,14 @@ impl Attempt {
                 Err(error) => errors.push(error),
             }
         }
-        for slot in [&mut self.singbox, &mut self.xray] {
-            if let Some(core) = slot {
-                match core.stop() {
-                    Ok(()) => *slot = None,
-                    Err(error) => errors.push(error),
-                }
+        if let Some(core) = &mut self.core {
+            match core.stop() {
+                Ok(()) => self.core = None,
+                Err(error) => errors.push(error),
             }
         }
         if let Some((name, owned)) = &self.tun {
-            if self.singbox.is_none() {
+            if self.core.is_none() {
                 match network::release_tun(name, owned.as_ref()) {
                     Ok(()) => self.tun = None,
                     Err(error) => errors.push(error),
@@ -754,6 +780,7 @@ fn wait_for_core(
 }
 
 struct DnsProbe {
+    domain: String,
     address: SocketAddr,
     packet: Vec<u8>,
     id: u16,
@@ -782,10 +809,15 @@ impl DnsProbe {
         }
         packet.extend([0, 0, 1, 0, 1]); // root, A, IN
         Ok(Self {
+            domain: name.to_owned(),
             address,
             packet,
             id,
         })
+    }
+
+    fn domain(&self) -> &str {
+        &self.domain
     }
 
     fn check(&mut self) -> (u16, bool) {
@@ -836,14 +868,12 @@ mod tests {
         let network = Network::open(dir.path()).unwrap();
 
         let mut first = Attempt::new(1, String::new(), RoutingRules::default(), 0, false);
-        first.xray = Some(fake_core(1, "Start-Sleep -Seconds 60", Signals::default()));
-        first.singbox = Some(fake_core(1, "Start-Sleep -Seconds 15; Write-Output 'FATAL configure tun interface: fixture'; exit 1", first.signals.clone()));
-        let xray_config = first.xray.as_ref().unwrap().config_path();
-        let singbox_config = first.singbox.as_ref().unwrap().config_path();
-        assert!(xray_config.is_file() && singbox_config.is_file());
+        first.core = Some(fake_core(1, "Start-Sleep -Seconds 15; Write-Output 'FATAL configure tun interface: fixture'; exit 1", first.signals.clone()));
+        let core_config = first.core.as_ref().unwrap().config_path();
+        assert!(core_config.is_file());
         std::thread::sleep(Duration::from_millis(100));
         assert!(!first.signals.lock().unwrap().ready);
-        assert!(first.singbox.as_mut().unwrap().check_running().is_ok());
+        assert!(first.core.as_mut().unwrap().check_running().is_ok());
         let error = first
             .activate_tun(
                 &epoch,
@@ -859,11 +889,11 @@ mod tests {
         );
         assert_eq!(calls.get(), 0);
         first.cleanup(Ok(&network)).unwrap();
-        assert!(first.xray.is_none() && first.singbox.is_none());
-        assert!(!xray_config.exists() && !singbox_config.exists());
+        assert!(first.core.is_none());
+        assert!(!core_config.exists());
 
         let mut second = Attempt::new(2, String::new(), RoutingRules::default(), 0, false);
-        second.singbox = Some(fake_core(
+        second.core = Some(fake_core(
             2,
             "Write-Output 'INFO sing-box started (0.01s)'; Start-Sleep -Seconds 60",
             second.signals.clone(),
@@ -891,7 +921,7 @@ mod tests {
     fn cancelled_start_never_confirms_tun() {
         let epoch = AtomicU64::new(1);
         let mut attempt = Attempt::new(1, String::new(), RoutingRules::default(), 0, false);
-        attempt.singbox = Some(fake_core(
+        attempt.core = Some(fake_core(
             1,
             "Start-Sleep -Seconds 30",
             attempt.signals.clone(),
@@ -904,6 +934,6 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(error, START_CANCELLED);
-        attempt.singbox.as_mut().unwrap().stop().unwrap();
+        attempt.core.as_mut().unwrap().stop().unwrap();
     }
 }

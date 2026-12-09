@@ -69,8 +69,8 @@ let activeUrl = null;
 const sessionStages = {
   configuration: 'Подготовка конфигурации',
   optional_rule_sets: 'Списки правил',
-  xray_socks: 'Запуск SOCKS Xray',
-  singbox_tun: 'Настройка TUN',
+  xray_tun: 'Настройка TUN (Xray)',
+  singbox_tun: 'Настройка TUN (sing-box)',
   dns_apply: 'Применение настроек DNS',
   dns_restore: 'Восстановление DNS',
   dns_probe: 'Проверка DNS',

@@ -107,3 +107,26 @@ fn save(path: &Path, base: &str, remote: &str) -> Result<(), String> {
     file.persist(path).map_err(|e| e.to_string())?;
     Ok(())
 }
+
+pub fn load_domains(path: &Path) -> Vec<String> {
+    let Ok(data) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(json) = serde_json::from_slice::<Value>(&data) else {
+        return Vec::new();
+    };
+    json["rules"]
+        .as_array()
+        .and_then(|rules| rules.first())
+        .and_then(|rule| rule["domain_suffix"].as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|name| !name.is_empty() && valid_domain(name))
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}

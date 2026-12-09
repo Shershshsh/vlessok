@@ -31,3 +31,4 @@ src-tauri/target
 # sing-box binary (download manually, see README)
 src-tauri/binaries/sing-box.exe
 src-tauri/binaries/*.exe
+src-tauri/binaries/*.dat

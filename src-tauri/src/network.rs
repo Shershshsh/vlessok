@@ -180,6 +180,19 @@ pub fn tun_adapter(name: &str) -> Result<Option<TunAdapter>, String> {
 }
 
 pub fn release_tun(name: &str, owned: Option<&TunAdapter>) -> Result<(), String> {
+    if let Some(device) = owned.and_then(|adapter| adapter.pnp_device_id.as_deref()) {
+        powershell(
+            "Освобождение TUN",
+            r#"
+            $dev = Get-PnpDevice -InstanceId $env:VLESSOK_TUN_DEVICE -ErrorAction SilentlyContinue
+            if ($dev) {
+                & "$env:SystemRoot\System32\pnputil.exe" /remove-device $env:VLESSOK_TUN_DEVICE | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "PnPUtil exit $LASTEXITCODE" }
+            }
+            "#,
+            &[("VLESSOK_TUN_DEVICE", device)],
+        )?;
+    }
     let Some(current) = tun_adapter(name)? else {
         return Ok(());
     };
@@ -200,6 +213,29 @@ pub fn release_tun(name: &str, owned: Option<&TunAdapter>) -> Result<(), String>
     Err(format!(
         "Проверка очистки TUN: адаптер {name} ещё присутствует"
     ))
+}
+
+pub fn cleanup_stale_tuns() -> Result<usize, String> {
+    let output = powershell(
+        "Очистка устаревших TUN",
+        r#"
+        $devices = @(Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | Where-Object {
+            $_.Status -eq 'Unknown' -and
+            $_.InstanceId -like 'SWD\WINTUN\*' -and
+            ($_.FriendlyName -eq 'sing-tun Tunnel' -or $_.FriendlyName -eq 'vlessok Tunnel')
+        })
+        $removed = 0
+        foreach ($dev in $devices) {
+            & "$env:SystemRoot\System32\pnputil.exe" /remove-device $dev.InstanceId | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                $removed++
+            }
+        }
+        $removed
+        "#,
+        &[],
+    )?;
+    Ok(output.trim().parse::<usize>().unwrap_or(0))
 }
 
 #[cfg(test)]

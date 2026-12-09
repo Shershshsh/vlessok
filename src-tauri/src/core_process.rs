@@ -42,7 +42,8 @@ impl CoreProcess {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000);
+            // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+            command.creation_flags(0x08000000 | 0x00000200);
         }
         let mut child = command
             .spawn()
@@ -96,14 +97,33 @@ impl CoreProcess {
             .map_err(|e| format!("{}: статус: {e}", self.name))?
             .is_none()
         {
-            if let Err(error) = self.child.kill() {
-                if self.child.try_wait().ok().flatten().is_none() {
-                    return Err(format!("{}: завершение: {error}", self.name));
+            #[cfg(windows)]
+            let exited_gracefully = {
+                request_graceful_stop(self.child.id());
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+                let mut stopped = false;
+                while std::time::Instant::now() < deadline {
+                    if self.child.try_wait().ok().flatten().is_some() {
+                        stopped = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                 }
+                stopped
+            };
+            #[cfg(not(windows))]
+            let exited_gracefully = false;
+
+            if !exited_gracefully {
+                if let Err(error) = self.child.kill() {
+                    if self.child.try_wait().ok().flatten().is_none() {
+                        return Err(format!("{}: завершение: {error}", self.name));
+                    }
+                }
+                self.child
+                    .wait()
+                    .map_err(|e| format!("{}: ожидание завершения: {e}", self.name))?;
             }
-            self.child
-                .wait()
-                .map_err(|e| format!("{}: ожидание завершения: {e}", self.name))?;
         }
         self.drain_output();
         if let Some(config) = &self.config {
@@ -181,3 +201,52 @@ pub struct CoreSignals {
 }
 
 pub type Signals = Arc<Mutex<CoreSignals>>;
+
+#[cfg(windows)]
+fn request_graceful_stop(pid: u32) {
+    use std::os::windows::process::CommandExt;
+
+    let Some(system_root) = std::env::var_os("SystemRoot") else {
+        return;
+    };
+    let ps = PathBuf::from(system_root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let script = r#"
+        $pidVal = [uint32]$env:VLESSOK_STOP_PID
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class CtrlBreak {
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool FreeConsole();
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool AttachConsole(uint dwProcessId);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetConsoleCtrlHandler(IntPtr HandlerRoutine, bool Add);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GenerateConsoleCtrlEvent(uint dwCtrlEvent, uint dwProcessGroupId);
+}
+"@
+        [CtrlBreak]::FreeConsole() | Out-Null
+        if ([CtrlBreak]::AttachConsole($pidVal)) {
+            [CtrlBreak]::SetConsoleCtrlHandler([IntPtr]::Zero, $true) | Out-Null
+            [CtrlBreak]::GenerateConsoleCtrlEvent(1, $pidVal) | Out-Null
+            [CtrlBreak]::FreeConsole() | Out-Null
+        }
+    "#;
+    let Ok(mut child) = Command::new(ps)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("VLESSOK_STOP_PID", pid.to_string())
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}

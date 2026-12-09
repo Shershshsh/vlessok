@@ -38,6 +38,22 @@ $resources = @(
         Hash = '1ca7a2cf61ba2c5d20b21a80d405b57933939751081cb289f07bd8ddf7cc3185'
     }
     @{
+        Name = 'geosite.dat'
+        Version = '26.11.9'
+        Uri = 'https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip'
+        ArchiveHash = '1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d'
+        Entry = 'geosite.dat'
+        Hash = 'daaae9760ab5e687845817967257a6e9883d42ac9c09f4b774a32bd5cb39b4d7'
+    }
+    @{
+        Name = 'geoip.dat'
+        Version = '26.11.9'
+        Uri = 'https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip'
+        ArchiveHash = '1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d'
+        Entry = 'geoip.dat'
+        Hash = '283119b5c7679d3cc9a750e1b6da693ecfd42e5d5036b57f0c2d0505f76e36f4'
+    }
+    @{
         Name = 'wintun.dll'
         Version = '0.14.1'
         Uri = 'https://www.wintun.net/builds/wintun-0.14.1.zip'
@@ -89,6 +105,7 @@ foreach ($resource in $resources) {
         if ((Get-Item -LiteralPath $target).VersionInfo.ProductVersion -ne $resource.Version) {
             throw 'Unexpected Wintun version'
         }
+    } elseif ($resource.Name -like '*.dat') {
     } else {
         $versionOutput = & $target version
         if ($LASTEXITCODE -ne 0 -or ($versionOutput -join ' ') -notmatch [regex]::Escape($resource.Version)) {

@@ -1,6 +1,6 @@
 # vlessok
 
-VPN-клиент для Windows x64 на базе Tauri. Поддерживает VLESS, Hysteria 1 и Hysteria 2. Системный TUN и маршрутизацию обслуживает sing-box. Для части профилей VLESS трафик проходит из sing-box через локальный SOCKS в Xray.
+VPN-клиент для Windows x64 на базе Tauri. Поддерживает VLESS, Hysteria 1 и Hysteria 2. Каждое ядро обслуживает системный TUN, маршрутизацию и DNS нативно без прослойки: Xray — для Reality (TCP/RAW/gRPC) и XHTTP/SplitHTTP, sing-box — для остальных профилей VLESS и Hysteria 1/2.
 
 ## Установка
 
@@ -8,14 +8,14 @@ VPN-клиент для Windows x64 на базе Tauri. Поддерживае�
 2. Выберите пакет Windows x64. Имя NSIS имеет вид `vlessok_<версия>_x64-setup.exe`, имя MSI — `vlessok_<версия>_x64_<локаль>.msi`.
 3. Установите приложение и запустите его через ярлык. Манифест запрашивает повышение прав при запуске EXE, чтобы клиент мог создать TUN.
 
-Требуются Windows 10 версии 2004 или новее либо Windows 11 и WebView2 Runtime. В чистой Windows проверьте наличие `sing-box.exe`, `xray.exe` и `wintun.dll` в каталоге `binaries` рядом с установленным EXE.
+Требуются Windows 10 версии 2004 или новее либо Windows 11 и WebView2 Runtime. В чистой Windows проверьте наличие `sing-box.exe`, `xray.exe`, `geosite.dat`, `geoip.dat` и `wintun.dll` в каталоге `binaries` рядом с установленным EXE.
 
 ## Профили и маршрутизация
 
 | Профиль VLESS | v1.2.0 | v1.2.1–1.2.4 |
 | --- | --- | --- |
-| XHTTP / SplitHTTP | Xray через sing-box | Xray через sing-box |
-| Reality с TCP/RAW, gRPC или без `type` | sing-box | Xray через sing-box |
+| XHTTP / SplitHTTP | Xray через sing-box | Xray (нативный TUN) |
+| Reality с TCP/RAW, gRPC или без `type` | sing-box | Xray (нативный TUN) |
 | WebSocket, в том числе Reality | sing-box | sing-box |
 | TCP/RAW и gRPC с TLS или без TLS | sing-box | sing-box |
 
@@ -58,6 +58,7 @@ npm run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis,msi -- --l
 | --- | --- | --- |
 | `sing-box.exe` | 1.13.21 с QUIC и Clash API | EXE игнорируется Git. Исходники и лицензия GPL опубликованы в upstream. [Релиз](https://github.com/SagerNet/sing-box/releases/tag/v1.13.21) |
 | `xray.exe` | 26.11.9 | EXE игнорируется Git. Условия распространения опубликованы вместе с исходниками. [Релиз](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) · [Лицензия](https://github.com/XTLS/Xray-core/blob/v26.11.9/LICENSE) |
+| `geosite.dat`, `geoip.dat` | 26.11.9 | `.dat` игнорируются Git. Извлекаются из официального ZIP Xray-core для нативной Geo-маршрутизации Xray. |
 | `wintun.dll` | 0.14.1 | DLL отслеживается в Git. Используйте подписанную amd64 DLL из официального ZIP согласно лицензии архива. [Wintun](https://www.wintun.net/) |
 
 Скрипт сверяет SHA-256 архивов и извлечённых файлов, затем версии повторно проверяются командами `sing-box.exe version` и `xray.exe version`. Для установленной копии используйте `Get-FileHash -Algorithm SHA256` на трёх файлах из её `binaries`. При распространении пакета включайте лицензионные уведомления и выполняйте условия upstream для поставляемых бинарников.
