@@ -1,0 +1,57 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install Rust and npm dependencies
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --target x86_64-pc-windows-msvc
+          rustup override set 1.95.0
+          npm ci
+      - name: Verify release resources and versions
+        shell: pwsh
+        run: |
+          ./scripts/check-release.ps1 -Download -Manifest release-manifest.json
+          $version = (Get-Content -Raw release-manifest.json | ConvertFrom-Json).app_version
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $($env:GITHUB_REF_NAME) does not match app_version v$version"
+          }
+      - name: Run tests
+        shell: pwsh
+        run: |
+          node --check src/main.js
+          node --check src/connections.js
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
+      - name: Build Windows x64 installers
+        shell: pwsh
+        run: |
+          npm run tauri build -- --ci --target x86_64-pc-windows-msvc --bundles nsis,msi -- --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bundle = 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle'
+          if (!(Get-ChildItem "$bundle/nsis" -Filter '*.exe') -or !(Get-ChildItem "$bundle/msi" -Filter '*.msi')) {
+            throw 'Both an NSIS and an MSI package are required'
+          }
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: vlessok ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+            release-manifest.json
