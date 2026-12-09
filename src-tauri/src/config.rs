@@ -673,7 +673,7 @@ fn build_xray_config(
                 "settings": {
                     "name": "vlessok-tun",
                     "desc": "vlessok Tunnel",
-                    "mtu": 1500,
+                    "mtu": crate::network::DEFAULT_TUN_MTU,
                     "gateway": ["172.28.240.1/30"],
                     "dns": ["172.28.240.2"],
                     "autoSystemRoutingTable": ["0.0.0.0/0"],
@@ -939,7 +939,7 @@ fn build_singbox_config(
             "strict_route": true,
             "stack": "system",
             "endpoint_independent_nat": false,
-            "mtu": 1500,
+            "mtu": crate::network::DEFAULT_TUN_MTU,
             "route_exclude_address": [server_cidr]
         })
     } else {
@@ -952,7 +952,7 @@ fn build_singbox_config(
             "strict_route": true,
             "stack": "system",
             "endpoint_independent_nat": false,
-            "mtu": 1500
+            "mtu": crate::network::DEFAULT_TUN_MTU
         })
     };
     config["inbounds"] = json!([tun_inbound]);
@@ -1364,7 +1364,8 @@ mod tests {
             };
             let config: Value = serde_json::from_str(&generated).unwrap();
             let configured =
-                crate::xray::configure_session(config, "vlessok-tun", 19053, "example.com");
+                crate::xray::configure_session(config, "vlessok-tun", 1392, 19053, "example.com");
+            assert_eq!(configured["inbounds"][0]["settings"]["mtu"], 1392);
             let json_str = configured.to_string();
             assert!(json_str.contains("session-dns"));
             assert!(json_str.contains("dns-probe"));
@@ -1401,8 +1402,9 @@ mod tests {
             assert_eq!(config["route"]["rule_set"].as_array().unwrap().iter()
                 .filter(|rule| rule["tag"] == tag).count(), 1);
         }
-        let config = crate::singbox::configure_session(config, "vlessok-tun", "127.0.0.1:19090",
+        let config = crate::singbox::configure_session(config, "vlessok-tun", 1392, "127.0.0.1:19090",
             "fixture", 19053);
+        assert_eq!(config["inbounds"][0]["mtu"], 1392);
         assert!(validate_with_singbox(&config.to_string()));
     }
 

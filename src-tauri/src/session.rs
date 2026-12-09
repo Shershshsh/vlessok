@@ -415,6 +415,7 @@ impl Worker {
             UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("Порт проверки DNS: {e}"))?;
         let dns_address = dns_socket.local_addr().map_err(|e| e.to_string())?;
         let probe = DnsProbe::new(dns_address, u16::from_be_bytes([entropy[12], entropy[13]]))?;
+        let tun_mtu = network::detect_tun_mtu(TUN_NAME);
 
         let monitor = match parsed {
             ProxyConfig::SingBox(singbox_json) => {
@@ -431,6 +432,7 @@ impl Worker {
                     config,
                     id,
                     TUN_NAME,
+                    tun_mtu,
                     &address.to_string(),
                     &secret,
                     dns_address.port(),
@@ -449,6 +451,7 @@ impl Worker {
                     config,
                     id,
                     TUN_NAME,
+                    tun_mtu,
                     dns_address.port(),
                     probe.domain(),
                     attempt.signals.clone(),

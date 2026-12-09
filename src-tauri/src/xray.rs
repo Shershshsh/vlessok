@@ -15,6 +15,7 @@ pub fn spawn(
     config: Value,
     session_id: u64,
     tun_name: &str,
+    tun_mtu: u32,
     dns_port: u16,
     probe_domain: &str,
     signals: Signals,
@@ -26,7 +27,7 @@ pub fn spawn(
             return Err(format!("{asset} отсутствует рядом с xray.exe"));
         }
     }
-    let config = configure_session(config, tun_name, dns_port, probe_domain);
+    let config = configure_session(config, tun_name, tun_mtu, dns_port, probe_domain);
     CoreProcess::spawn(
         "Xray",
         &binary,
@@ -42,10 +43,12 @@ pub fn spawn(
 pub fn configure_session(
     mut config: Value,
     tun_name: &str,
+    tun_mtu: u32,
     dns_port: u16,
     probe_domain: &str,
 ) -> Value {
     config["inbounds"][0]["settings"]["name"] = json!(tun_name);
+    config["inbounds"][0]["settings"]["mtu"] = json!(tun_mtu);
     config["inbounds"].as_array_mut().unwrap().push(json!({
         "tag": "session-dns",
         "listen": "127.0.0.1",

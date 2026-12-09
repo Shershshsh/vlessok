@@ -238,6 +238,73 @@ pub fn cleanup_stale_tuns() -> Result<usize, String> {
     Ok(output.trim().parse::<usize>().unwrap_or(0))
 }
 
+pub const DEFAULT_TUN_MTU: u32 = 1400;
+const MIN_TUN_MTU: u32 = 1280;
+const MAX_TUN_MTU: u32 = 1420;
+const TUN_MTU_OVERHEAD: u32 = 100;
+
+pub fn compute_tun_mtu(physical_mtu: Option<u32>) -> u32 {
+    match physical_mtu {
+        Some(mtu) if mtu >= MIN_TUN_MTU => mtu
+            .saturating_sub(TUN_MTU_OVERHEAD)
+            .clamp(MIN_TUN_MTU, MAX_TUN_MTU),
+        _ => DEFAULT_TUN_MTU,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct InterfaceMtu {
+    alias: String,
+    mtu: u32,
+}
+
+pub fn detect_tun_mtu(exclude_tun: &str) -> u32 {
+    let result = powershell(
+        "Определение MTU",
+        r#"
+        $exclude = $env:VLESSOK_EXCLUDE_TUN
+        $routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+            Where-Object { $_.InterfaceAlias -ne $exclude -and $_.InterfaceAlias -notlike 'vlessok-tun*' } |
+            Sort-Object { $_.RouteMetric + $_.InterfaceMetric }
+        foreach ($r in $routes) {
+            $ipif = Get-NetIPInterface -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+            if ($ipif -and $ipif.ConnectionState -eq 'Connected' -and $ipif.NlMtu -gt 0) {
+                @{ Alias = [string]$r.InterfaceAlias; Mtu = [uint32]$ipif.NlMtu } | ConvertTo-Json -Compress
+                break
+            }
+        }
+        "#,
+        &[("VLESSOK_EXCLUDE_TUN", exclude_tun)],
+    );
+    match result {
+        Ok(raw) if !raw.is_empty() => match serde_json::from_str::<InterfaceMtu>(&raw) {
+            Ok(info) => {
+                let tun_mtu = compute_tun_mtu(Some(info.mtu));
+                log::info!(
+                    "Автовыбор MTU: интерфейс '{}' (MTU {}) → TUN MTU {}",
+                    info.alias,
+                    info.mtu,
+                    tun_mtu
+                );
+                tun_mtu
+            }
+            Err(error) => {
+                log::warn!("Автовыбор MTU: не удалось разобрать ответ ({error}), используется {DEFAULT_TUN_MTU}");
+                DEFAULT_TUN_MTU
+            }
+        },
+        Ok(_) => {
+            log::info!("Автовыбор MTU: активный маршрут по умолчанию не найден, используется {DEFAULT_TUN_MTU}");
+            DEFAULT_TUN_MTU
+        }
+        Err(error) => {
+            log::warn!("Автовыбор MTU: {error}, используется {DEFAULT_TUN_MTU}");
+            DEFAULT_TUN_MTU
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,6 +315,18 @@ mod tests {
         let adapter: TunAdapter = serde_json::from_str(json).unwrap();
         assert_eq!(adapter.interface_guid, "fixture");
         assert_eq!(adapter.pnp_device_id.as_deref(), Some(r"ROOT\NET\0001"));
+    }
+
+    #[test]
+    fn computes_tun_mtu_with_overhead_and_bounds() {
+        assert_eq!(compute_tun_mtu(Some(1500)), 1400);
+        assert_eq!(compute_tun_mtu(Some(1492)), 1392);
+        assert_eq!(compute_tun_mtu(Some(1480)), 1380);
+        assert_eq!(compute_tun_mtu(Some(1400)), 1300);
+        assert_eq!(compute_tun_mtu(Some(1300)), 1280);
+        assert_eq!(compute_tun_mtu(Some(9000)), 1420);
+        assert_eq!(compute_tun_mtu(Some(0)), 1400);
+        assert_eq!(compute_tun_mtu(None), 1400);
     }
 }
 

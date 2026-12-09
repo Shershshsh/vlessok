@@ -7,6 +7,7 @@ pub fn spawn(
     config: Value,
     session_id: u64,
     tun_name: &str,
+    tun_mtu: u32,
     controller: &str,
     secret: &str,
     dns_port: u16,
@@ -16,7 +17,7 @@ pub fn spawn(
     if !binary.with_file_name("wintun.dll").is_file() {
         return Err("wintun.dll отсутствует рядом с sing-box.exe".into());
     }
-    let config = configure_session(config, tun_name, controller, secret, dns_port);
+    let config = configure_session(config, tun_name, tun_mtu, controller, secret, dns_port);
     CoreProcess::spawn(
         "sing-box",
         &binary,
@@ -32,11 +33,13 @@ pub fn spawn(
 pub fn configure_session(
     mut config: Value,
     tun_name: &str,
+    tun_mtu: u32,
     controller: &str,
     secret: &str,
     dns_port: u16,
 ) -> Value {
     config["inbounds"][0]["interface_name"] = json!(tun_name);
+    config["inbounds"][0]["mtu"] = json!(tun_mtu);
     config["inbounds"].as_array_mut().unwrap().push(json!({
         "type": "direct",
         "tag": "session-dns",
