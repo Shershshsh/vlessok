@@ -1,6 +1,6 @@
 [package]
 name = "vlessok"
-version = "1.2.5"
+version = "1.2.6"
 description = "Минималистичный VPN-клиент для VLESS+Reality+Vision"
 authors = ["shershshsh"]
 edition = "2021"
