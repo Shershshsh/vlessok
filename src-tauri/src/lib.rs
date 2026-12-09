@@ -164,32 +164,129 @@ async fn get_current_external_ip() -> Result<String, String> {
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-async fn check_ping(url: String) -> Result<u64, String> {
+fn parse_ping_ms(out: &[u8]) -> Option<u64> {
+    for line in out.split(|&b| b == b'\n') {
+        let Some(ttl_pos) = line.windows(4).position(|w| w.eq_ignore_ascii_case(b"TTL=")) else {
+            continue;
+        };
+        let before_ttl = line[..ttl_pos]
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())
+            .map_or(&[][..], |end| &line[..=end]);
+        let token = before_ttl.rsplit(|b| b.is_ascii_whitespace()).next()?;
+        let sep = token.iter().position(|&b| b == b'=' || b == b'<')?;
+        let digits: Vec<u8> = token[sep + 1..]
+            .iter()
+            .copied()
+            .take_while(u8::is_ascii_digit)
+            .collect();
+        if digits.is_empty() {
+            return None;
+        }
+        let ms = std::str::from_utf8(&digits).ok()?.parse::<u64>().ok()?;
+        return Some(ms.max(1));
+    }
+    None
+}
+
+fn measure_ping(url: &str) -> Result<u64, String> {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
+    use std::time::{Duration, Instant};
     use url::Url;
-    use std::net::{TcpStream, ToSocketAddrs};
-    use std::time::{Instant, Duration};
 
     let (normalized_url, _) = config::normalize_port_hopping_url(url.trim())?;
-    let parsed = Url::parse(&normalized_url).map_err(|e| format!("Invalid URL: {}", e))?;
-    let host = parsed.host_str().ok_or("No host in URL")?;
+    let parsed = Url::parse(&normalized_url).map_err(|e| format!("Invalid URL: {e}"))?;
+    let raw_host = parsed.host_str().ok_or("No host in URL")?;
+    let host = raw_host.trim_start_matches('[').trim_end_matches(']');
     let port = parsed.port().unwrap_or(443);
 
-    let addr_str = format!("{}:{}", host, port);
-    let mut addrs = addr_str.to_socket_addrs().map_err(|e| format!("DNS resolution failed: {}", e))?;
-    let addr = addrs.next().ok_or("Could not resolve address")?;
+    let addr: SocketAddr = if let Ok(ip) = host.parse::<IpAddr>() {
+        SocketAddr::new(ip, port)
+    } else {
+        let mut addrs: Vec<SocketAddr> = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS resolution failed: {e}"))?
+            .collect();
+        addrs
+            .iter()
+            .copied()
+            .find(SocketAddr::is_ipv4)
+            .or_else(|| addrs.drain(..).next())
+            .ok_or("Could not resolve address")?
+    };
 
-    let start = Instant::now();
+    let route = match network::physical_route(session::TUN_NAME) {
+        Ok(route) => route,
+        Err(error) => {
+            log::warn!("Определение физического интерфейса для пинга: {error}");
+            None
+        }
+    };
+
     let timeout = Duration::from_millis(2500);
-    if let Ok(_) = TcpStream::connect_timeout(&addr, timeout) {
-        return Ok(start.elapsed().as_millis() as u64);
+    if let (Some(route), SocketAddr::V4(target_v4)) = (&route, addr) {
+        log::debug!(
+            "Пинг {addr} через физический интерфейс {} ({})",
+            route.alias,
+            route.address
+        );
+        let local_ip = route
+            .address
+            .parse::<Ipv4Addr>()
+            .map_err(|e| format!("Invalid physical interface IP {}: {e}", route.address))?;
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .map_err(|e| format!("Socket error: {e}"))?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            use windows::Win32::Networking::WinSock::{
+                setsockopt, IPPROTO_IP, IP_UNICAST_IF, SOCKET,
+            };
+            let if_bytes = route.interface_index.to_be_bytes();
+            let rc = unsafe {
+                setsockopt(
+                    SOCKET(sock.as_raw_socket() as usize),
+                    IPPROTO_IP.0,
+                    IP_UNICAST_IF as i32,
+                    Some(&if_bytes),
+                )
+            };
+            if rc != 0 {
+                log::warn!(
+                    "IP_UNICAST_IF({}) завершился с кодом {}",
+                    route.interface_index,
+                    rc
+                );
+            }
+        }
+        sock.bind(&SocketAddr::V4(SocketAddrV4::new(local_ip, 0)).into())
+            .map_err(|e| format!("Bind physical interface {}: {e}", route.address))?;
+        let start = Instant::now();
+        if sock
+            .connect_timeout(&SocketAddr::V4(target_v4).into(), timeout)
+            .is_ok()
+        {
+            return Ok((start.elapsed().as_millis() as u64).max(1));
+        }
+    } else {
+        let start = Instant::now();
+        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+            return Ok((start.elapsed().as_millis() as u64).max(1));
+        }
     }
 
     // Для UDP-протоколов (Hysteria) TCP порт может быть закрыт, пробуем ICMP пинг
     let ip_str = addr.ip().to_string();
-    let ping_start = Instant::now();
     let mut cmd = std::process::Command::new("ping");
-    cmd.args(["-n", "1", "-w", "2000", &ip_str]);
+    cmd.args(["-n", "1", "-w", "2000"]);
+    if let (Some(route), SocketAddr::V4(_)) = (&route, addr) {
+        cmd.args(["-S", &route.address]);
+    }
+    cmd.arg(&ip_str);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -198,11 +295,20 @@ async fn check_ping(url: String) -> Result<u64, String> {
     }
     if let Ok(output) = cmd.output() {
         if output.status.success() {
-            return Ok(ping_start.elapsed().as_millis() as u64);
+            if let Some(ms) = parse_ping_ms(&output.stdout) {
+                return Ok(ms);
+            }
         }
     }
 
     Err("Connection failed (TCP & ICMP unreachable)".to_string())
+}
+
+#[tauri::command]
+async fn check_ping(url: String) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || measure_ping(&url))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -593,7 +699,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_external_ip;
+    use super::{measure_ping, parse_external_ip, parse_ping_ms};
 
     #[test]
     fn parses_only_valid_external_ips() {
@@ -605,6 +711,36 @@ mod tests {
         assert_eq!(parse_external_ip("<!DOCTYPE html><html><body>ifconfig</body></html>"), None);
         assert_eq!(parse_external_ip("   "), None);
         assert_eq!(parse_external_ip("error 502 bad gateway"), None);
+    }
+
+    #[test]
+    fn parses_ping_rtt_across_locales() {
+        assert_eq!(
+            parse_ping_ms(b"Reply from 1.1.1.1: bytes=32 time=14ms TTL=57\r\n"),
+            Some(14)
+        );
+        assert_eq!(
+            parse_ping_ms(b"Reply from 10.0.0.1: bytes=32 time<1ms TTL=128"),
+            Some(1)
+        );
+        assert_eq!(
+            parse_ping_ms(
+                b"\x8e\xe2\xa2\xa5\xe2 \xae\xe2 1.1.1.1: \xe7\xa8\xe1\xab\xae \xa1\xa0\xa9\xe2=32 \xa2\xe0\xa5\xac\xef=23\xac\xe1 TTL=57"
+            ),
+            Some(23)
+        );
+        assert_eq!(parse_ping_ms(b"Request timed out."), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_ping_bypasses_tun() {
+        let target = std::env::var("VLESSOK_PING_TARGET")
+            .expect("Укажите VLESSOK_PING_TARGET=host:port");
+        let url = format!("vless://00000000-0000-0000-0000-000000000000@{target}");
+        let ms = measure_ping(&url).expect("measure_ping failed");
+        println!("live_ping_bypasses_tun({target}) = {ms} ms");
+        assert!(ms > 1, "Ожидался реальный RTT > 1 мс, получено {ms} мс");
     }
 }
 

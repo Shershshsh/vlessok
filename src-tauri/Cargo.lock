@@ -4373,7 +4373,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vlessok"
-version = "1.2.7"
+version = "1.2.8"
 dependencies = [
  "chrono",
  "env_logger",
@@ -4381,6 +4381,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "socket2",
  "sysinfo",
  "tauri",
  "tauri-build",

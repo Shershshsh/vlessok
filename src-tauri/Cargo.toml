@@ -1,6 +1,6 @@
 [package]
 name = "vlessok"
-version = "1.2.7"
+version = "1.2.8"
 description = "Минималистичный VPN-клиент для VLESS+Reality+Vision"
 authors = ["shershshsh"]
 edition = "2021"
@@ -37,6 +37,7 @@ ureq = "2"
 tauri-plugin-dialog = "2.7.1"
 sysinfo = "0.39.3"
 chrono = "0.4"
+socket2 = "0.6"
 windows = { version = "0.58", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -45,6 +46,7 @@ windows = { version = "0.58", features = [
     "Win32_System_JobObjects",
     "Win32_System_Threading",
     "Win32_Foundation",
-    "Win32_Security"
+    "Win32_Security",
+    "Win32_Networking_WinSock"
 ] }
 

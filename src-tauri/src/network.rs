@@ -179,19 +179,29 @@ pub fn tun_adapter(name: &str) -> Result<Option<TunAdapter>, String> {
         .map_err(|e| format!("Идентификатор TUN: {e}"))
 }
 
+fn remove_pnp_device(device: &str) -> Result<(), String> {
+    powershell(
+        "Освобождение TUN",
+        r#"
+        $id = $env:VLESSOK_TUN_DEVICE
+        $dev = Get-PnpDevice -InstanceId $id -ErrorAction SilentlyContinue
+        if ($dev) {
+            & "$env:SystemRoot\System32\pnputil.exe" /remove-device $id | Out-Null
+            $code = $LASTEXITCODE
+            if ($code -ne 0 -and (Get-PnpDevice -InstanceId $id -ErrorAction SilentlyContinue)) {
+                throw "PnPUtil exit $code"
+            }
+        }
+        exit 0
+        "#,
+        &[("VLESSOK_TUN_DEVICE", device)],
+    )
+    .map(|_| ())
+}
+
 pub fn release_tun(name: &str, owned: Option<&TunAdapter>) -> Result<(), String> {
     if let Some(device) = owned.and_then(|adapter| adapter.pnp_device_id.as_deref()) {
-        powershell(
-            "Освобождение TUN",
-            r#"
-            $dev = Get-PnpDevice -InstanceId $env:VLESSOK_TUN_DEVICE -ErrorAction SilentlyContinue
-            if ($dev) {
-                & "$env:SystemRoot\System32\pnputil.exe" /remove-device $env:VLESSOK_TUN_DEVICE | Out-Null
-                if ($LASTEXITCODE -ne 0) { throw "PnPUtil exit $LASTEXITCODE" }
-            }
-            "#,
-            &[("VLESSOK_TUN_DEVICE", device)],
-        )?;
+        remove_pnp_device(device)?;
     }
     let Some(current) = tun_adapter(name)? else {
         return Ok(());
@@ -201,11 +211,7 @@ pub fn release_tun(name: &str, owned: Option<&TunAdapter>) -> Result<(), String>
         .and_then(|owned| owned.pnp_device_id.as_ref())
         .filter(|device| current.pnp_device_id.as_ref() == Some(device));
     if let Some(device) = device {
-        powershell(
-            "Освобождение TUN",
-            "& \"$env:SystemRoot\\System32\\pnputil.exe\" /remove-device $env:VLESSOK_TUN_DEVICE | Out-Null; if ($LASTEXITCODE -ne 0) { throw \"PnPUtil exit $LASTEXITCODE\" }",
-            &[("VLESSOK_TUN_DEVICE", device)],
-        )?;
+        remove_pnp_device(device)?;
         if tun_adapter(name)?.is_none() {
             return Ok(());
         }
@@ -250,6 +256,50 @@ pub fn compute_tun_mtu(physical_mtu: Option<u32>) -> u32 {
             .clamp(MIN_TUN_MTU, MAX_TUN_MTU),
         _ => DEFAULT_TUN_MTU,
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PhysicalRoute {
+    pub alias: String,
+    pub interface_index: u32,
+    pub address: String,
+}
+
+pub fn physical_route(exclude_tun: &str) -> Result<Option<PhysicalRoute>, String> {
+    let raw = powershell(
+        "Определение физического интерфейса",
+        r#"
+        $exclude = $env:VLESSOK_EXCLUDE_TUN
+        $routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+            Where-Object { $_.InterfaceAlias -ne $exclude -and $_.InterfaceAlias -notlike 'vlessok-tun*' } |
+            Sort-Object { $_.RouteMetric + $_.InterfaceMetric }
+        foreach ($r in $routes) {
+            $ipif = Get-NetIPInterface -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+            if ($ipif -and $ipif.ConnectionState -eq 'Connected') {
+                $ip = Get-NetIPAddress -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                    Where-Object { $_.IPAddress -notlike '169.254.*' } |
+                    Select-Object -First 1
+                if ($ip -and $ip.IPAddress) {
+                    @{
+                        Alias = [string]$r.InterfaceAlias
+                        InterfaceIndex = [uint32]$r.InterfaceIndex
+                        Address = [string]$ip.IPAddress
+                    } | ConvertTo-Json -Compress
+                    break
+                }
+            }
+        }
+        exit 0
+        "#,
+        &[("VLESSOK_EXCLUDE_TUN", exclude_tun)],
+    )?;
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|e| format!("Физический интерфейс: {e}"))
 }
 
 #[derive(Deserialize)]
@@ -328,6 +378,24 @@ mod tests {
         assert_eq!(compute_tun_mtu(Some(0)), 1400);
         assert_eq!(compute_tun_mtu(None), 1400);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn release_tun_treats_missing_device_as_released() {
+        let adapter = TunAdapter {
+            interface_guid: "{00000000-0000-0000-0000-000000000001}".into(),
+            pnp_device_id: Some(r"SWD\WINTUN\{00000000-0000-0000-0000-000000000000}".into()),
+        };
+        release_tun("vlessok-test-missing", Some(&adapter)).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_non_zero_exit_without_stderr_reports_exit_code() {
+        let error = powershell("test-step", "exit 3", &[]).unwrap_err();
+        assert!(error.contains("test-step"), "unexpected error: {error}");
+        assert!(error.contains('3'), "unexpected error: {error}");
+    }
 }
 
 pub fn flush_dns() -> Result<(), String> {
@@ -371,10 +439,21 @@ fn powershell(step: &str, script: &str, env: &[(&str, &str)]) -> Result<String, 
         .wait_with_output()
         .map_err(|e| format!("{step}: {e}"))?;
     if !output.status.success() {
-        return Err(format!(
-            "{step}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if !stderr.is_empty() {
+            return Err(format!("{step}: {stderr}"));
+        }
+        let code = output
+            .status
+            .code()
+            .map_or_else(|| "unknown".to_owned(), |code| code.to_string());
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let detail = if stdout.is_empty() {
+            format!("PowerShell завершился с кодом {code}")
+        } else {
+            format!("PowerShell завершился с кодом {code}; {stdout}")
+        };
+        return Err(format!("{step}: {detail}"));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }

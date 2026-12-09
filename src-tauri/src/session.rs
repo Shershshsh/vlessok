@@ -14,7 +14,7 @@ use tauri::{AppHandle, Emitter};
 
 const START_CANCELLED: &str = "Подключение отменено";
 const HEALTH_INTERVAL: Duration = Duration::from_secs(10);
-const TUN_NAME: &str = "vlessok-tun";
+pub(crate) const TUN_NAME: &str = "vlessok-tun";
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -706,12 +706,25 @@ impl Attempt {
                 Err(error) => errors.push(error),
             }
         }
-        if let Some((name, owned)) = &self.tun {
+        if let Some((name, owned)) = self.tun.take() {
             if self.core.is_none() {
-                match network::release_tun(name, owned.as_ref()) {
-                    Ok(()) => self.tun = None,
-                    Err(error) => errors.push(error),
+                if let Err(error) = network::release_tun(&name, owned.as_ref()) {
+                    match network::tun_adapter(&name) {
+                        Ok(None) => {
+                            log::warn!("[session={}] TUN уже удалён ядром: {error}", self.id);
+                        }
+                        Ok(Some(_)) => {
+                            self.tun = Some((name, owned));
+                            errors.push(error);
+                        }
+                        Err(check_error) => {
+                            self.tun = Some((name, owned));
+                            errors.push(format!("{error}\n{check_error}"));
+                        }
+                    }
                 }
+            } else {
+                self.tun = Some((name, owned));
             }
         }
         if self.restore_dns {

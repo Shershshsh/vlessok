@@ -9,15 +9,17 @@ $repo = Split-Path -Parent $PSScriptRoot
 $backend = Join-Path $repo 'src-tauri'
 $binaries = Join-Path $backend 'binaries'
 $npm = Get-Content -Raw (Join-Path $repo 'package.json') | ConvertFrom-Json
-$npmLock = Get-Content -Raw (Join-Path $repo 'package-lock.json') | ConvertFrom-Json -AsHashtable
+$npmLockRaw = Get-Content -Raw (Join-Path $repo 'package-lock.json')
+$npmLockVersion = [regex]::Match($npmLockRaw, '^\{\s*"name"\s*:\s*"vlessok"\s*,\s*"version"\s*:\s*"([^"]+)"').Groups[1].Value
+$npmLockRootVersion = [regex]::Match($npmLockRaw, '"packages"\s*:\s*\{\s*""\s*:\s*\{\s*"name"\s*:\s*"vlessok"\s*,\s*"version"\s*:\s*"([^"]+)"').Groups[1].Value
 $tauri = Get-Content -Raw (Join-Path $backend 'tauri.conf.json') | ConvertFrom-Json
 $cargo = Get-Content -Raw (Join-Path $backend 'Cargo.toml')
 $cargoVersion = [regex]::Match($cargo, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
 $lock = Get-Content -Raw (Join-Path $backend 'Cargo.lock')
 $cargoLockVersion = [regex]::Match($lock, '(?m)^name = "vlessok"\r?\nversion = "([^"]+)"').Groups[1].Value
-$versions = @($npm.version, $npmLock.version, $npmLock.packages[''].version, $tauri.version, $cargoVersion, $cargoLockVersion)
-if (!$cargoVersion -or @($versions | Select-Object -Unique).Count -ne 1) {
-    throw "Versions differ across package.json, package-lock.json, tauri.conf.json, Cargo.toml and Cargo.lock ($versions)"
+$versions = @($npm.version, $npmLockVersion, $npmLockRootVersion, $tauri.version, $cargoVersion, $cargoLockVersion)
+if (($versions | Where-Object { [string]::IsNullOrWhiteSpace($_) }) -or @($versions | Select-Object -Unique).Count -ne 1) {
+    throw "Versions differ or are missing across package.json, package-lock.json, tauri.conf.json, Cargo.toml and Cargo.lock ($versions)"
 }
 
 $resources = @(
