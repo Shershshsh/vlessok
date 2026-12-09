@@ -538,7 +538,7 @@ fn parse_hysteria2(
             .unwrap_or(false);
 
     if params.keys().any(|key| key.eq_ignore_ascii_case("pinSHA256") || key.eq_ignore_ascii_case("pin_sha256")) {
-        return Err("Hysteria 2: pinSHA256 закрепляет сертификат, этот формат pin в sing-box 1.13.11 не поддерживается".into());
+        return Err("Hysteria 2: pinSHA256 закрепляет сертификат, этот формат pin в sing-box 1.13.21 не поддерживается".into());
     }
 
     let mut tls_obj = json!({

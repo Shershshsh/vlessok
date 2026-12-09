@@ -56,8 +56,8 @@ npm run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis,msi -- --l
 
 | Ресурс в `src-tauri/binaries` | Проверенная версия Windows amd64 | Источник и условия распространения |
 | --- | --- | --- |
-| `sing-box.exe` | 1.13.11 с QUIC и Clash API | EXE игнорируется Git. Исходники и лицензия GPL опубликованы в upstream. [Релиз](https://github.com/SagerNet/sing-box/releases/tag/v1.13.11) |
-| `xray.exe` | 26.10.21 | EXE игнорируется Git. Условия распространения опубликованы вместе с исходниками. [Релиз](https://github.com/XTLS/Xray-core/releases/tag/v26.10.21) · [Лицензия](https://github.com/XTLS/Xray-core/blob/v26.10.21/LICENSE) |
+| `sing-box.exe` | 1.13.21 с QUIC и Clash API | EXE игнорируется Git. Исходники и лицензия GPL опубликованы в upstream. [Релиз](https://github.com/SagerNet/sing-box/releases/tag/v1.13.21) |
+| `xray.exe` | 26.11.9 | EXE игнорируется Git. Условия распространения опубликованы вместе с исходниками. [Релиз](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) · [Лицензия](https://github.com/XTLS/Xray-core/blob/v26.11.9/LICENSE) |
 | `wintun.dll` | 0.14.1 | DLL отслеживается в Git. Используйте подписанную amd64 DLL из официального ZIP согласно лицензии архива. [Wintun](https://www.wintun.net/) |
 
 Скрипт сверяет SHA-256 архивов и извлечённых файлов, затем версии повторно проверяются командами `sing-box.exe version` и `xray.exe version`. Для установленной копии используйте `Get-FileHash -Algorithm SHA256` на трёх файлах из её `binaries`. При распространении пакета включайте лицензионные уведомления и выполняйте условия upstream для поставляемых бинарников.

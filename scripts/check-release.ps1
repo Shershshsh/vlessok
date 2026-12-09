@@ -23,19 +23,19 @@ if (!$cargoVersion -or @($versions | Select-Object -Unique).Count -ne 1) {
 $resources = @(
     @{
         Name = 'sing-box.exe'
-        Version = '1.13.11'
-        Uri = 'https://github.com/SagerNet/sing-box/releases/download/v1.13.11/sing-box-1.13.11-windows-amd64.zip'
-        ArchiveHash = '30ecceaebb659195aa67d0a9a398c75c42fb263e079f5499a5f1dcecfa138507'
-        Entry = 'sing-box-1.13.11-windows-amd64/sing-box.exe'
-        Hash = 'd8ef05b096347b1dc22b22d9b19808f7d20b518422b7e1bc3ff10afb64418470'
+        Version = '1.13.21'
+        Uri = 'https://github.com/SagerNet/sing-box/releases/download/v1.13.21/sing-box-1.13.21-windows-amd64.zip'
+        ArchiveHash = 'a03291793d3a3c6e266447a58140657ac099ff278abf3b8ff678932356a62ced'
+        Entry = 'sing-box-1.13.21-windows-amd64/sing-box.exe'
+        Hash = 'ccb2fad603c89efcbc14358ab40b2c7000a5bb4e3bffa170d5c355cda90757ba'
     }
     @{
         Name = 'xray.exe'
-        Version = '26.10.21'
-        Uri = 'https://github.com/XTLS/Xray-core/releases/download/v26.10.21/Xray-windows-64.zip'
-        ArchiveHash = 'fc58c39ee2f2717b4c54d28d374362389e5319b20ae44aea76ea45a5243ec827'
+        Version = '26.11.9'
+        Uri = 'https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip'
+        ArchiveHash = '1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d'
         Entry = 'xray.exe'
-        Hash = 'c77a00eb84fb93ae044c2d771a1cabcc033b81e487253fbc35b12df6879c1e15'
+        Hash = '1ca7a2cf61ba2c5d20b21a80d405b57933939751081cb289f07bd8ddf7cc3185'
     }
     @{
         Name = 'wintun.dll'
