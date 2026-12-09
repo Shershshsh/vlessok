@@ -579,7 +579,16 @@ impl Worker {
             shared.controller = None;
         }
         drop(shared);
-        log::info!("[session={id}] {stage}");
+        let level = match phase {
+            Phase::Failed => log::Level::Error,
+            Phase::Degraded => log::Level::Warn,
+            _ => log::Level::Info,
+        };
+        if status.detail.is_empty() {
+            log::log!(level, "[session={id}] {stage}");
+        } else {
+            log::log!(level, "[session={id}] {stage}: {}", status.detail);
+        }
         record(&self.shared, id, stage, None);
         let _ = self.app.emit("session-status", status);
     }
@@ -623,6 +632,7 @@ impl Attempt {
             || true,
         )
         .map_err(|error| with_stage("Готовность TUN sing-box", error))?;
+        log::info!("[session={}] sing-box сообщил о готовности TUN", self.id);
         let (name, owned) = self.tun.as_mut().unwrap();
         *owned = Some(verify(name)?.ok_or("sing-box готов, но интерфейс TUN отсутствует")?);
         self.check_cores()?;

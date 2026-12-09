@@ -770,12 +770,25 @@ fn build_singbox_config(
         }
     }
 
-    let mut route_rules = vec![
-        json!({ "action": "sniff", "sniffer": ["http", "tls", "quic"], "timeout": "100ms" }),
+    let rule_mode = routing_rules.is_some_and(|rules| rules.routing_mode == RoutingMode::Rule);
+    let mut sniff = json!({ "action": "sniff", "sniffer": ["http", "tls", "quic"], "timeout": "100ms" });
+    let mut route_rules = Vec::new();
+    if rule_mode {
+        // A browser can send its TLS ClientHello after the short sniff timeout.
+        // In split tunneling that connection would otherwise fall back to direct.
+        let mut https_sniff = sniff.clone();
+        https_sniff["port"] = json!([443]);
+        https_sniff["timeout"] = json!("500ms");
+        route_rules.push(https_sniff);
+        sniff["port"] = json!([443]);
+        sniff["invert"] = json!(true);
+    }
+    route_rules.extend([
+        sniff,
         // Защита от петли до hijack-dns: DNS и трафик самих sing-box и xray всегда идут напрямую
         json!({ "process_name": ["sing-box.exe", "xray.exe"], "outbound": "direct" }),
         json!({ "port": [53], "action": "hijack-dns" }),
-    ];
+    ]);
 
     // Явный bypass для сервера прокси
     if is_ip {
