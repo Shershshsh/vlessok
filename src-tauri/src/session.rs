@@ -580,8 +580,13 @@ impl Worker {
                 let pending = self.pending_rules.take();
                 self.start(url, rules, epoch, true);
                 self.pending_rules = pending;
-            } else {
+            } else if active.failed_probes >= 2
+                || active.changed_route
+                || self.shared.lock().unwrap().status.phase != Phase::Ready
+            {
                 self.degraded(id, "dns_probe", "Проверка DNS через прокси не прошла");
+            } else {
+                active.probe_at = Instant::now() + Duration::from_secs(3);
             }
         }
     }
@@ -829,7 +834,7 @@ impl DnsProbe {
         self.packet[..2].copy_from_slice(&id);
         let exchange = || -> std::io::Result<bool> {
             let socket = UdpSocket::bind("127.0.0.1:0")?;
-            socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
             socket.connect(self.address)?;
             socket.send(&self.packet)?;
             let mut answer = [0; 4096];

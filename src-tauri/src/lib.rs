@@ -122,25 +122,46 @@ fn relaunch_as_admin() -> Result<(), String> {
 
 
 
+fn parse_external_ip(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    trimmed.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string())
+}
+
 #[tauri::command]
 async fn get_current_external_ip() -> Result<String, String> {
-    let timeout = std::time::Duration::from_secs(3);
-    
-    // Основной сервис api.ipify.org
-    if let Ok(response) = ureq::get("https://api.ipify.org").timeout(timeout).call() {
-        if let Ok(text) = response.into_string() {
-            return Ok(text.trim().to_string());
+    tauri::async_runtime::spawn_blocking(|| {
+        use std::io::Read;
+
+        let agent = ureq::AgentBuilder::new()
+            .try_proxy_from_env(false)
+            .redirects(0)
+            .timeout(std::time::Duration::from_secs(3))
+            .build();
+        for url in [
+            "https://api.ipify.org",
+            "https://ifconfig.me/ip",
+            "https://icanhazip.com",
+        ] {
+            let Ok(response) = agent.get(url).call() else {
+                continue;
+            };
+            let mut buf = Vec::with_capacity(256);
+            if response.into_reader().take(256).read_to_end(&mut buf).is_err() {
+                continue;
+            }
+            if let Ok(text) = std::str::from_utf8(&buf) {
+                if let Some(ip) = parse_external_ip(text) {
+                    return Ok(ip);
+                }
+            }
         }
-    }
-    
-    // Резервный сервис ifconfig.me
-    if let Ok(response) = ureq::get("https://ifconfig.me").timeout(timeout).call() {
-        if let Ok(text) = response.into_string() {
-            return Ok(text.trim().to_string());
-        }
-    }
-    
-    Err("Не удалось определить IP".to_string())
+        Err("Не удалось определить IP".to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -568,5 +589,22 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("Ошибка при запуске приложения vlessok");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_external_ip;
+
+    #[test]
+    fn parses_only_valid_external_ips() {
+        assert_eq!(parse_external_ip("203.0.113.5\n").as_deref(), Some("203.0.113.5"));
+        assert_eq!(
+            parse_external_ip(" 2606:4700:4700::1111 \r\n").as_deref(),
+            Some("2606:4700:4700::1111")
+        );
+        assert_eq!(parse_external_ip("<!DOCTYPE html><html><body>ifconfig</body></html>"), None);
+        assert_eq!(parse_external_ip("   "), None);
+        assert_eq!(parse_external_ip("error 502 bad gateway"), None);
+    }
 }
 

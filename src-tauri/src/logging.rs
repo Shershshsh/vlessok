@@ -96,7 +96,7 @@ fn prune_debug_logs(dir: &Path) -> io::Result<()> {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if entry.file_type()?.is_file()
-            && name.starts_with("vlessok_debug_")
+            && (name.starts_with("vlessok_debug_") || name.starts_with("vlessok_2"))
             && name.ends_with(".log")
         {
             files.push(entry.path());
@@ -107,4 +107,32 @@ fn prune_debug_logs(dir: &Path) -> io::Result<()> {
         fs::remove_file(path)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prunes_old_debug_and_legacy_timestamped_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("vlessok_latest.log"), b"latest").unwrap();
+        for name in [
+            "vlessok_20261117_081236.log",
+            "vlessok_20261130_113754.log",
+            "vlessok_debug_20261204_144441_721.log",
+            "vlessok_debug_20261204_160023_046.log",
+            "vlessok_debug_20261204_212335_870.log",
+            "vlessok_debug_20261206_142615_560.1.log",
+            "vlessok_debug_20261206_142615_560.log",
+            "vlessok_debug_20261209_114206_951.log",
+        ] {
+            fs::write(dir.path().join(name), b"log").unwrap();
+        }
+        prune_debug_logs(dir.path()).unwrap();
+        assert!(dir.path().join("vlessok_latest.log").is_file());
+        assert!(!dir.path().join("vlessok_20261117_081236.log").exists());
+        assert!(!dir.path().join("vlessok_20261130_113754.log").exists());
+        assert!(dir.path().join("vlessok_debug_20261209_114206_951.log").is_file());
+    }
 }

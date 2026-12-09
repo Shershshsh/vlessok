@@ -716,10 +716,7 @@ fn build_xray_config(
             },
             {
                 "tag": "dns-out",
-                "protocol": "dns",
-                "settings": {
-                    "nonIPQuery": "reject"
-                }
+                "protocol": "dns"
             }
         ],
         "routing": {
