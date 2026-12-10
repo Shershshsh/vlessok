@@ -60,11 +60,23 @@ pub fn configure_session(
             "network": "udp"
         }
     }));
-    config["dns"]["servers"].as_array_mut().unwrap().insert(
+    let probe_domains = vec![format!("full:{probe_domain}")];
+    let dns_servers = config["dns"]["servers"].as_array_mut().unwrap();
+    dns_servers.insert(
         0,
         json!({
             "tag": "dns-probe",
             "address": "https://1.1.1.1/dns-query",
+            "domains": probe_domains,
+            "disableCache": true,
+            "skipFallback": true
+        }),
+    );
+    dns_servers.insert(
+        1,
+        json!({
+            "tag": "dns-probe-fallback",
+            "address": "https://8.8.8.8/dns-query",
             "domains": [format!("full:{probe_domain}")],
             "disableCache": true,
             "skipFallback": true
@@ -83,7 +95,7 @@ pub fn configure_session(
         1,
         json!({
             "type": "field",
-            "inboundTag": ["dns-probe"],
+            "inboundTag": ["dns-probe", "dns-probe-fallback"],
             "outboundTag": "proxy"
         }),
     );

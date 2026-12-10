@@ -504,8 +504,8 @@ fn build_xray_config(
     }
 
     let mut route_rules = vec![
-        json!({ "type": "field", "inboundTag": ["dns-remote"], "outboundTag": "proxy" }),
-        json!({ "type": "field", "inboundTag": ["dns-local"], "outboundTag": "direct" }),
+        json!({ "type": "field", "inboundTag": ["dns-remote", "dns-remote-fallback"], "outboundTag": "proxy" }),
+        json!({ "type": "field", "inboundTag": ["dns-local", "dns-local-fallback"], "outboundTag": "direct" }),
         json!({ "type": "field", "process": ["self/"], "outboundTag": "direct" }),
         json!({ "type": "field", "inboundTag": ["tun-in"], "port": "53", "outboundTag": "dns-out" }),
     ];
@@ -692,12 +692,22 @@ fn build_xray_config(
                 {
                     "tag": "dns-local",
                     "address": "1.1.1.1",
+                    "domains": local_domains.clone(),
+                    "skipFallback": true
+                },
+                {
+                    "tag": "dns-local-fallback",
+                    "address": "8.8.8.8",
                     "domains": local_domains,
                     "skipFallback": true
                 },
                 {
                     "tag": "dns-remote",
                     "address": "https://1.1.1.1/dns-query"
+                },
+                {
+                    "tag": "dns-remote-fallback",
+                    "address": "https://8.8.8.8/dns-query"
                 }
             ]
         },
@@ -1369,6 +1379,38 @@ mod tests {
             assert!(json_str.contains("geosite:youtube"));
             assert!(json_str.contains("geoip:ru"));
             assert!(json_str.contains("domain:custom.domain.com"));
+
+            let servers = configured["dns"]["servers"].as_array().unwrap();
+            let find_server = |tag: &str| servers.iter().find(|s| s["tag"] == tag).unwrap();
+            assert_eq!(find_server("dns-probe")["address"], "https://1.1.1.1/dns-query");
+            assert_eq!(find_server("dns-probe-fallback")["address"], "https://8.8.8.8/dns-query");
+            assert_eq!(find_server("dns-local")["address"], "1.1.1.1");
+            assert_eq!(find_server("dns-local")["skipFallback"], true);
+            assert_eq!(find_server("dns-local-fallback")["address"], "8.8.8.8");
+            assert_eq!(find_server("dns-local-fallback")["skipFallback"], true);
+            assert_eq!(find_server("dns-remote")["address"], "https://1.1.1.1/dns-query");
+            assert_eq!(find_server("dns-remote-fallback")["address"], "https://8.8.8.8/dns-query");
+
+            let rules_arr = configured["routing"]["rules"].as_array().unwrap();
+            assert!(rules_arr.iter().any(|r| {
+                r["outboundTag"] == "proxy"
+                    && r["inboundTag"].as_array().is_some_and(|tags| {
+                        tags.contains(&json!("dns-probe")) && tags.contains(&json!("dns-probe-fallback"))
+                    })
+            }));
+            assert!(rules_arr.iter().any(|r| {
+                r["outboundTag"] == "proxy"
+                    && r["inboundTag"].as_array().is_some_and(|tags| {
+                        tags.contains(&json!("dns-remote")) && tags.contains(&json!("dns-remote-fallback"))
+                    })
+            }));
+            assert!(rules_arr.iter().any(|r| {
+                r["outboundTag"] == "direct"
+                    && r["inboundTag"].as_array().is_some_and(|tags| {
+                        tags.contains(&json!("dns-local")) && tags.contains(&json!("dns-local-fallback"))
+                    })
+            }));
+
             assert!(validate_with_xray(&json_str));
         }
     }

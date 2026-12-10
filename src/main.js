@@ -9,6 +9,7 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const dialog = window.__TAURI__.plugin?.dialog || window.__TAURI__.dialog;
+const currentWindow = window.__TAURI__.window?.getCurrentWindow?.();
 
 // ============================================================
 // Ссылки на DOM-элементы
@@ -25,8 +26,10 @@ let btnCancelProfile;
 
 let btnConnect;
 let btnDisconnect;
+let statusPill;
 let statusDot;
 let statusText;
+let connectionStateSpan;
 let logOutput;
 let btnClearLog;
 
@@ -130,6 +133,7 @@ window.addEventListener('keydown', (e) => {
       const m = document.getElementById(id);
       if (m) m.classList.add('hidden');
     });
+    closeProfileModal();
     return;
   }
 
@@ -193,7 +197,7 @@ function renderProfiles() {
     }
     localStorage.setItem('vlessok_last_profile_id', profileSelect.value);
     
-    if(btnConnect && statusText && statusText.textContent === 'ОТКЛЮЧЕНО') btnConnect.disabled = false;
+    if(btnConnect && ['disconnected', 'failed'].includes(lastStatus.phase)) btnConnect.disabled = false;
     if(btnEditProfile) btnEditProfile.disabled = false;
     if(btnDeleteProfile) btnDeleteProfile.disabled = false;
   }
@@ -313,11 +317,11 @@ function addLog(message, type = 'info') {
 // ============================================================
 const sessionPresentation = {
   disconnected: ['ОТКЛЮЧЕНО', 'disconnected', 'var(--disconnected-color)'],
-  starting: ['ПОДКЛЮЧЕНИЕ…', 'connecting', '#f39c12'],
+  starting: ['ПОДКЛЮЧЕНИЕ…', 'connecting', 'var(--warning)'],
   ready: ['ПОДКЛЮЧЕНО', 'connected', 'var(--connected-color)'],
-  degraded: ['СОЕДИНЕНИЕ НЕСТАБИЛЬНО', 'connecting', '#f39c12'],
-  stopping: ['ОТКЛЮЧЕНИЕ…', 'connecting', '#f39c12'],
-  failed: ['СБОЙ СЕССИИ', 'disconnected', 'var(--disconnected-color)']
+  degraded: ['НЕСТАБИЛЬНО', 'connecting', 'var(--warning)'],
+  stopping: ['ОТКЛЮЧЕНИЕ…', 'connecting', 'var(--warning)'],
+  failed: ['СБОЙ', 'disconnected', 'var(--disconnected-color)']
 };
 
 function renderSession(status) {
@@ -326,9 +330,19 @@ function renderSession(status) {
   lastStatus = status;
   const { phase, stage, detail, session_id: sessionId } = status;
   const [label, dot, color] = sessionPresentation[phase];
+  if (statusPill) statusPill.dataset.phase = phase;
   statusDot.className = 'status-dot ' + dot;
   statusText.textContent = label;
   statusText.style.color = color;
+  if (connectionStateSpan) {
+    if (phase === 'degraded') {
+      connectionStateSpan.textContent = 'Нестабильно';
+      connectionStateSpan.className = 'info-value status-degraded';
+    } else {
+      connectionStateSpan.textContent = 'Защищён';
+      connectionStateSpan.className = 'info-value status-protected';
+    }
+  }
   btnConnect.disabled = !['disconnected', 'failed'].includes(phase);
   btnDisconnect.disabled = ['disconnected', 'stopping'].includes(phase);
   profileSelect.disabled = ['starting', 'stopping'].includes(phase);
@@ -349,9 +363,12 @@ function renderSession(status) {
 
 async function showConnectionInfo(url, sessionId) {
   try {
-    serverNameSpan.textContent = extractHostname(url);
+    const host = extractHostname(url);
+    serverNameSpan.textContent = host;
+    serverNameSpan.title = host;
   } catch {
     serverNameSpan.textContent = 'Неизвестно';
+    serverNameSpan.title = '';
   }
   externalIpSpan.textContent = 'Определяем…';
   doCheckPing(url);
@@ -782,8 +799,10 @@ window.addEventListener('DOMContentLoaded', async () => {
 
     btnConnect       = getEl('btn-connect');
     btnDisconnect    = getEl('btn-disconnect');
+    statusPill       = getEl('status-pill');
     statusDot        = getEl('status-dot');
     statusText       = getEl('status-text');
+    connectionStateSpan = getEl('connection-state');
     logOutput        = getEl('log-output');
     btnClearLog      = getEl('btn-clear-log');
     
@@ -797,7 +816,9 @@ window.addEventListener('DOMContentLoaded', async () => {
     serverNameSpan   = getEl('server-name');
     serverPingSpan   = getEl('server-ping');
     btnRefreshPing   = getEl('btn-refresh-ping');
-    btnResetNetwork  = getEl('btn-reset-network');
+
+    bindEvent(getEl('btn-win-minimize'), 'click', () => currentWindow?.minimize());
+    bindEvent(getEl('btn-win-close'), 'click', () => currentWindow?.close());
 
     // Находим элементы маршрутизации
     routingGlobalRadio = getEl('routing-global');

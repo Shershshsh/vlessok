@@ -3,6 +3,7 @@
 // ============================================================
 
 const { invoke } = window.__TAURI__.core;
+const currentWindow = window.__TAURI__.window?.getCurrentWindow?.();
 const monitorStatus = document.getElementById('monitor-status');
 let sessionId = null;
 let currentConnections = [];
@@ -93,10 +94,10 @@ function updateSortButtonsUI() {
     if (type === 'process') btn.textContent = 'По процессу';
 
     if (dir === 'desc') {
-      btn.textContent += ' ⬇';
+      btn.textContent += ' ↓';
       btn.classList.add('active');
     } else if (dir === 'asc') {
-      btn.textContent += ' ⬆';
+      btn.textContent += ' ↑';
       btn.classList.add('active');
     } else {
       btn.classList.remove('active');
@@ -204,6 +205,14 @@ function renderList() {
     const groupedFiltered = Array.from(groupedMap.values());
 
     listContainer.innerHTML = '';
+
+    if (groupedFiltered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'connections-empty';
+      empty.textContent = 'Нет активных соединений';
+      listContainer.appendChild(empty);
+      return;
+    }
 
     groupedFiltered.forEach(c => {
       const card = document.createElement('div');
@@ -331,6 +340,10 @@ sortBtns.forEach(btn => {
     renderList();
   });
 });
+
+document.getElementById('btn-win-minimize')?.addEventListener('click', () => currentWindow?.minimize());
+document.getElementById('btn-win-maximize')?.addEventListener('click', () => currentWindow?.toggleMaximize());
+document.getElementById('btn-win-close')?.addEventListener('click', () => currentWindow?.close());
 
 // Запуск
 fetchConnections();

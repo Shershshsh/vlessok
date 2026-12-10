@@ -328,8 +328,11 @@ async fn open_connections_window(app: tauri::AppHandle) -> Result<(), String> {
         tauri::WebviewUrl::App("/connections.html".into())
     )
     .title("Монитор соединений")
-    .inner_size(800.0, 700.0)
-    .min_inner_size(600.0, 400.0)
+    .decorations(false)
+    .shadow(true)
+    .inner_size(680.0, 600.0)
+    .min_inner_size(400.0, 440.0)
+    .max_inner_size(1200.0, 960.0)
     .build()
     .map_err(|e| format!("Ошибка создания окна: {}", e))?;
 

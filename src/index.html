@@ -9,184 +9,309 @@
   </head>
 
   <body>
-    <main class="container">
-
-      <!-- ====================================================== -->
-      <!-- ЗАГОЛОВОК                                              -->
-      <!-- ====================================================== -->
-      <div class="header">
-        <h1 class="app-title">vlessok</h1>
-        <p class="app-subtitle">VLESS · Reality · Vision</p>
-      </div>
-
-      <!-- ====================================================== -->
-      <!-- ИНДИКАТОР СТАТУСА ПОДКЛЮЧЕНИЯ                         -->
-      <!-- Опрашивается каждую секунду через is_connected        -->
-      <!-- ====================================================== -->
-      <div class="status-block" style="position: sticky; top: 0; z-index: 10;">
-        <span id="status-dot" class="status-dot disconnected"></span>
-        <span id="status-text" class="status-text">ОТКЛЮЧЕНО</span>
-      </div>
-
-      <!-- ====================================================== -->
-      <!-- МАРШРУТИЗАЦИЯ (split tunneling)                       -->
-      <!-- ====================================================== -->
-      <div class="routing-block">
-        <label class="input-label">Режим маршрутизации:</label>
-        <div class="mode-switch">
-          <label>
-            <input type="radio" id="routing-global" name="routing-mode" value="global" checked>
-            <span>ГЛОБАЛЬНО</span>
-          </label>
-          <label>
-            <input type="radio" id="routing-rule" name="routing-mode" value="rule">
-            <span>ПРАВИЛО</span>
-          </label>
+    <div class="app-shell">
+      <!-- Кастомная шапка окна -->
+      <header class="titlebar" data-tauri-drag-region>
+        <div class="titlebar-brand" data-tauri-drag-region>
+          <svg class="brand-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 2.5L4.5 5.8v5.7c0 5.1 3.2 9.4 7.5 10.9 4.3-1.5 7.5-5.8 7.5-10.9V5.8L12 2.5z" />
+            <path d="M9.5 12.2l1.8 1.8 3.6-3.8" />
+          </svg>
+          <span class="app-title">vlessok</span>
+          <span class="protocol-badge">TUN</span>
         </div>
 
-        <div id="rules-section" class="rules-section hidden">
-          <div id="rules-empty-warning" class="log-entry log-warn hidden">
-            ⚠ В режиме ПРАВИЛО без правил весь трафик идёт мимо VPN.
-          </div>
-          
-          <div class="rules-tabs">
-            <button class="tab-btn active" data-tab="domains">ДОМЕНЫ (<span id="count-domains">0</span>)</button>
-            <button class="tab-btn" data-tab="geo">GEOIP/GEOSITE (<span id="count-geo">0</span>)</button>
-            <button class="tab-btn" data-tab="processes">ПРОЦЕССЫ (<span id="count-processes">0</span>)</button>
+        <div class="titlebar-right">
+          <div id="status-pill" class="status-pill" data-phase="disconnected" data-tauri-drag-region>
+            <span id="status-dot" class="status-dot disconnected"></span>
+            <span id="status-text" class="status-text">ОТКЛЮЧЕНО</span>
           </div>
 
-          <!-- Вкладка ДОМЕНЫ -->
-          <div id="tab-domains" class="tab-content active">
-            <div class="rules-input-row">
-              <input type="text" id="input-domain" class="rule-input" placeholder="youtube.com">
-              <button id="btn-add-domain" class="btn btn-add">+ Добавить</button>
-              <button id="btn-mass-domain" class="btn btn-secondary">Вставить списком</button>
-              <button id="btn-clear-domains" class="btn btn-disconnect">Очистить всё</button>
+          <div class="window-controls">
+            <button id="btn-win-minimize" class="win-btn" type="button" title="Свернуть" aria-label="Свернуть">
+              <svg viewBox="0 0 12 12" aria-hidden="true">
+                <line x1="2" y1="6" x2="10" y2="6" />
+              </svg>
+            </button>
+            <button id="btn-win-close" class="win-btn win-btn-close" type="button" title="Закрыть" aria-label="Закрыть">
+              <svg viewBox="0 0 12 12" aria-hidden="true">
+                <line x1="2.5" y1="2.5" x2="9.5" y2="9.5" />
+                <line x1="9.5" y1="2.5" x2="2.5" y2="9.5" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main class="container">
+        <!-- Профиль и управление подключением -->
+        <section class="card control-card">
+          <div class="input-block">
+            <label class="section-label" for="profile-select">Профиль подключения</label>
+            <div class="profile-header">
+              <select id="profile-select" class="rule-input profile-select"></select>
+              <button id="btn-add-profile" class="btn-icon-square btn-icon-accent" type="button" title="Добавить профиль" aria-label="Добавить профиль">
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <line x1="8" y1="3" x2="8" y2="13" />
+                  <line x1="3" y1="8" x2="13" y2="8" />
+                </svg>
+              </button>
+              <button id="btn-edit-profile" class="btn-icon-square" type="button" title="Редактировать профиль" aria-label="Редактировать профиль">
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M11.3 2.7a1.4 1.4 0 0 1 2 2L5.5 12.5 2.5 13.5l1-3 7.8-7.8z" />
+                </svg>
+              </button>
+              <button id="btn-delete-profile" class="btn-icon-square btn-icon-danger" type="button" title="Удалить профиль" aria-label="Удалить профиль">
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M3.5 4.5h9M6 4.5V3h4v1.5M5 4.5l.6 8.2a1 1 0 0 0 1 .8h2.8a1 1 0 0 0 1-.8L11 4.5" />
+                </svg>
+              </button>
             </div>
-            <p class="rule-hint">Можно вставлять любой формат, включая полные ссылки — всё нормализуется.</p>
-            <div id="list-domains" class="rules-list"></div>
           </div>
 
-          <!-- Вкладка GEO -->
-          <div id="tab-geo" class="tab-content hidden">
-            <div class="preset-geo-list">
-              <label><input type="checkbox" class="preset-geo" value="russia_pack"> Russia Pack (inside-raw.lst) - Обход блокировок РФ</label>
-              <label><input type="checkbox" class="preset-geo" value="telegram_combo"> Telegram (домены и процесс telegram.exe)</label>
-              <label><input type="checkbox" class="preset-geo" value="discord_combo"> Discord (домены и процесс discord.exe)</label>
-              <label><input type="checkbox" class="preset-geo" value="geosite:google"> Все Google (geosite:google)</label>
+          <div class="buttons-block">
+            <button id="btn-connect" class="btn btn-connect" type="button">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <polygon points="4.5,2.8 13,8 4.5,13.2" fill="currentColor" stroke="none" />
+              </svg>
+              <span>Подключить</span>
+            </button>
+            <button id="btn-disconnect" class="btn btn-disconnect" type="button" disabled>
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <rect x="4" y="4" width="8" height="8" rx="1.2" fill="currentColor" stroke="none" />
+              </svg>
+              <span>Отключить</span>
+            </button>
+          </div>
+
+          <div id="connection-info" class="connection-info hidden">
+            <div class="info-grid">
+              <div class="info-cell">
+                <span class="info-label">Состояние</span>
+                <span id="connection-state" class="info-value status-protected">Защищён</span>
+              </div>
+              <div class="info-cell">
+                <span class="info-label">Ваш IP</span>
+                <span id="external-ip" class="info-value">Загрузка...</span>
+              </div>
+              <div class="info-cell">
+                <span class="info-label">Сервер</span>
+                <span id="server-name" class="info-value">...</span>
+              </div>
+              <div class="info-cell">
+                <span class="info-label">Пинг</span>
+                <span class="info-value info-ping-row">
+                  <span id="server-ping">...</span>
+                  <button id="btn-refresh-ping" class="btn-icon" type="button" title="Обновить пинг" aria-label="Обновить пинг">
+                    <svg viewBox="0 0 16 16" aria-hidden="true">
+                      <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7" />
+                      <polyline points="13.5 2.5 13.5 5.5 10.5 5.5" />
+                    </svg>
+                  </button>
+                </span>
+              </div>
             </div>
-            <div class="rules-input-row">
-              <input type="text" id="input-geo" class="rule-input" placeholder="geosite:netflix">
-              <button id="btn-add-geo" class="btn btn-add">+ Добавить</button>
-              <button id="btn-mass-geo" class="btn btn-secondary">Вставить списком</button>
-              <button id="btn-clear-geo" class="btn btn-disconnect">Очистить всё</button>
+          </div>
+        </section>
+
+        <!-- Маршрутизация (split tunneling) -->
+        <section class="card routing-block">
+          <div class="section-row">
+            <span class="section-label">Маршрутизация</span>
+            <div class="mode-switch">
+              <label>
+                <input type="radio" id="routing-global" name="routing-mode" value="global" checked>
+                <span>Глобально</span>
+              </label>
+              <label>
+                <input type="radio" id="routing-rule" name="routing-mode" value="rule">
+                <span>Правила</span>
+              </label>
             </div>
-            <div id="list-geo" class="rules-list"></div>
           </div>
 
-          <!-- Вкладка ПРОЦЕССЫ -->
-          <div id="tab-processes" class="tab-content hidden">
-            <div class="rules-input-row">
-              <input type="text" id="input-process" class="rule-input" placeholder="telegram.exe">
-              <button id="btn-add-process" class="btn btn-add">+ Добавить</button>
-              <button id="btn-pick-process" class="btn btn-secondary">📁 Выбрать exe...</button>
-              <button id="btn-mass-process" class="btn btn-secondary">Вставить списком</button>
-              <button id="btn-clear-processes" class="btn btn-disconnect">Очистить всё</button>
+          <div id="rules-section" class="rules-section hidden">
+            <div id="rules-empty-warning" class="alert-warn hidden">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M8 2.2L1.8 13h12.4L8 2.2z" />
+                <line x1="8" y1="6.3" x2="8" y2="9.6" />
+                <circle cx="8" cy="11.4" r="0.6" fill="currentColor" stroke="none" />
+              </svg>
+              <span>В режиме «Правила» без записей весь трафик идёт мимо VPN.</span>
             </div>
-            <div id="list-processes" class="rules-list"></div>
+
+            <div class="rules-tabs">
+              <button class="tab-btn active" type="button" data-tab="domains">Домены (<span id="count-domains">0</span>)</button>
+              <button class="tab-btn" type="button" data-tab="geo">Geo (<span id="count-geo">0</span>)</button>
+              <button class="tab-btn" type="button" data-tab="processes">Процессы (<span id="count-processes">0</span>)</button>
+            </div>
+
+            <!-- Вкладка ДОМЕНЫ -->
+            <div id="tab-domains" class="tab-content active">
+              <div class="rule-add-bar">
+                <input type="text" id="input-domain" class="rule-input" placeholder="youtube.com">
+                <button id="btn-add-domain" class="btn-compact btn-add" type="button">
+                  <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <line x1="8" y1="3.5" x2="8" y2="12.5" />
+                    <line x1="3.5" y1="8" x2="12.5" y2="8" />
+                  </svg>
+                  <span>Добавить</span>
+                </button>
+              </div>
+              <div class="rule-toolbar">
+                <button id="btn-mass-domain" class="btn-chip" type="button">
+                  <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <line x1="4" y1="4.5" x2="13" y2="4.5" />
+                    <line x1="4" y1="8" x2="13" y2="8" />
+                    <line x1="4" y1="11.5" x2="13" y2="11.5" />
+                  </svg>
+                  <span>Списком</span>
+                </button>
+                <button id="btn-clear-domains" class="btn-chip btn-chip-danger" type="button">
+                  <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M3.5 4.5h9M6 4.5V3h4v1.5M5 4.5l.6 8.2a1 1 0 0 0 1 .8h2.8a1 1 0 0 0 1-.8L11 4.5" />
+                  </svg>
+                  <span>Очистить</span>
+                </button>
+              </div>
+              <p class="rule-hint">Можно вставлять ссылки целиком — формат нормализуется сам.</p>
+              <div id="list-domains" class="rules-list"></div>
+            </div>
+
+            <!-- Вкладка GEO -->
+            <div id="tab-geo" class="tab-content hidden">
+              <div class="preset-geo-list">
+                <label><input type="checkbox" class="preset-geo" value="russia_pack"> <span>Russia Pack (inside-raw.lst) — обход блокировок РФ</span></label>
+                <label><input type="checkbox" class="preset-geo" value="telegram_combo"> <span>Telegram (домены и telegram.exe)</span></label>
+                <label><input type="checkbox" class="preset-geo" value="discord_combo"> <span>Discord (домены и discord.exe)</span></label>
+                <label><input type="checkbox" class="preset-geo" value="geosite:google"> <span>Все сервисы Google (geosite:google)</span></label>
+              </div>
+              <div class="rule-add-bar">
+                <input type="text" id="input-geo" class="rule-input" placeholder="geosite:netflix">
+                <button id="btn-add-geo" class="btn-compact btn-add" type="button">
+                  <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <line x1="8" y1="3.5" x2="8" y2="12.5" />
+                    <line x1="3.5" y1="8" x2="12.5" y2="8" />
+                  </svg>
+                  <span>Добавить</span>
+                </button>
+              </div>
+              <div class="rule-toolbar">
+                <button id="btn-mass-geo" class="btn-chip" type="button">
+                  <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <line x1="4" y1="4.5" x2="13" y2="4.5" />
+                    <line x1="4" y1="8" x2="13" y2="8" />
+                    <line x1="4" y1="11.5" x2="13" y2="11.5" />
+                  </svg>
+                  <span>Списком</span>
+                </button>
+                <button id="btn-clear-geo" class="btn-chip btn-chip-danger" type="button">
+                  <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M3.5 4.5h9M6 4.5V3h4v1.5M5 4.5l.6 8.2a1 1 0 0 0 1 .8h2.8a1 1 0 0 0 1-.8L11 4.5" />
+                  </svg>
+                  <span>Очистить</span>
+                </button>
+              </div>
+              <div id="list-geo" class="rules-list"></div>
+            </div>
+
+            <!-- Вкладка ПРОЦЕССЫ -->
+            <div id="tab-processes" class="tab-content hidden">
+              <div class="rule-add-bar">
+                <input type="text" id="input-process" class="rule-input" placeholder="telegram.exe">
+                <button id="btn-add-process" class="btn-compact btn-add" type="button">
+                  <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <line x1="8" y1="3.5" x2="8" y2="12.5" />
+                    <line x1="3.5" y1="8" x2="12.5" y2="8" />
+                  </svg>
+                  <span>Добавить</span>
+                </button>
+              </div>
+              <div class="rule-toolbar">
+                <button id="btn-pick-process" class="btn-chip" type="button">
+                  <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <rect x="2.5" y="3" width="11" height="10" rx="1.5" />
+                    <line x1="2.5" y1="6" x2="13.5" y2="6" />
+                  </svg>
+                  <span>Выбрать процесс</span>
+                </button>
+                <button id="btn-mass-process" class="btn-chip" type="button">
+                  <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <line x1="4" y1="4.5" x2="13" y2="4.5" />
+                    <line x1="4" y1="8" x2="13" y2="8" />
+                    <line x1="4" y1="11.5" x2="13" y2="11.5" />
+                  </svg>
+                  <span>Списком</span>
+                </button>
+                <button id="btn-clear-processes" class="btn-chip btn-chip-danger" type="button">
+                  <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M3.5 4.5h9M6 4.5V3h4v1.5M5 4.5l.6 8.2a1 1 0 0 0 1 .8h2.8a1 1 0 0 0 1-.8L11 4.5" />
+                  </svg>
+                  <span>Очистить</span>
+                </button>
+              </div>
+              <div id="list-processes" class="rules-list"></div>
+            </div>
           </div>
-        </div>
-      </div>
+        </section>
 
-      <!-- ====================================================== -->
-      <!-- ПОЛЕ ВВОДА VLESS-URL (ПРОФИЛИ)                        -->
-      <!-- ====================================================== -->
-      <div class="input-block">
-        <label class="input-label">Профиль VLESS</label>
-        <div class="profile-header">
-          <select id="profile-select" class="rule-input"></select>
-          <button id="btn-add-profile" class="btn btn-add" title="Добавить профиль">+</button>
-          <button id="btn-edit-profile" class="btn btn-secondary" title="Редактировать профиль">✎</button>
-          <button id="btn-delete-profile" class="btn btn-disconnect" title="Удалить профиль">✕</button>
-        </div>
-      </div>
-
-      <!-- ====================================================== -->
-      <!-- РЕЖИМ ПОДКЛЮЧЕНИЯ И СТАТУС                            -->
-      <!-- ====================================================== -->
-      <!-- Режим SOCKS/TUN удален. Всегда используется системный VPN (TUN). -->
-
-      <!-- ИНФО-БЛОК ПОДКЛЮЧЕНИЯ (Скрыт по умолчанию) -->
-      <div id="connection-info" class="connection-info hidden">
-        <div class="info-grid">
-          <div class="info-cell">
-            <span class="info-label">Состояние:</span>
-            <span class="info-value status-protected">🟢 Защищён</span>
+        <!-- Журнал событий -->
+        <section class="card log-block">
+          <div class="log-header">
+            <span class="log-title">Журнал событий</span>
+            <div class="log-actions">
+              <button id="btn-export-diagnostics" class="btn-ghost" type="button" title="Экспорт диагностики">
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M8 2.5v7.5M5.2 7.2L8 10l2.8-2.8M3 12.5h10" />
+                </svg>
+                <span>Экспорт</span>
+              </button>
+              <button id="btn-clear-log" class="btn-ghost" type="button">
+                <span>Очистить</span>
+              </button>
+            </div>
           </div>
-          <div class="info-cell">
-            <span class="info-label">Ваш IP:</span>
-            <span id="external-ip" class="info-value">Загрузка...</span>
+          <div id="log-output" class="log-output">
+            <div class="log-entry log-info">Выберите профиль VLESS или Hysteria и нажмите «Подключить».</div>
           </div>
-          <div class="info-cell">
-            <span class="info-label">Сервер:</span>
-            <span id="server-name" class="info-value">...</span>
+        </section>
+
+        <!-- Подвал -->
+        <footer class="app-footer">
+          <div class="footer-meta">
+            <span class="version-text">v1.2.9</span>
+            <label class="debug-toggle">
+              <input type="checkbox" id="checkbox-debug">
+              <span>Дебаг-логи</span>
+            </label>
           </div>
-          <div class="info-cell">
-            <span class="info-label">Пинг:</span>
-            <span class="info-value">
-              <span id="server-ping">...</span> 
-              <button id="btn-refresh-ping" class="btn-icon" title="Обновить пинг">🔄</button>
-            </span>
+          <div class="footer-actions">
+            <button id="btn-open-connections" class="btn-text btn-text-accent" type="button">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <polyline points="2 9 5 9 7 4 9.5 12 11.5 7.5 14 7.5" />
+              </svg>
+              <span>Монитор</span>
+            </button>
+            <button id="btn-reset-network" class="btn-text" type="button">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M13 8a5 5 0 1 1-1.3-3.4" />
+                <polyline points="13 2.5 13 5.3 10.2 5.3" />
+              </svg>
+              <span>Сброс сети</span>
+            </button>
           </div>
-        </div>
-      </div>
+        </footer>
+      </main>
+    </div>
 
-      <!-- ====================================================== -->
-      <!-- КНОПКИ УПРАВЛЕНИЯ                                     -->
-      <!-- ====================================================== -->
-      <div class="buttons-block">
-        <button id="btn-connect" class="btn btn-connect" type="button">
-          ▶ Подключить
-        </button>
-        <button id="btn-disconnect" class="btn btn-disconnect" type="button" disabled>
-          ■ Отключить
-        </button>
-      </div>
-
-      <!-- ====================================================== -->
-      <!-- ЛОГ СОБЫТИЙ                                           -->
-      <!-- Здесь выводятся статусы операций и ошибки             -->
-      <!-- ====================================================== -->
-      <div class="log-block">
-        <div class="log-header">
-          <span class="log-title">Журнал событий</span>
-          <button id="btn-export-diagnostics" class="btn-clear" type="button">Экспорт диагностики</button>
-          <button id="btn-clear-log" class="btn-clear" type="button">Очистить</button>
-        </div>
-        <div id="log-output" class="log-output">
-          <div class="log-entry log-info">Выберите профиль VLESS или Hysteria и нажмите «Подключить».</div>
-        </div>
-      </div>
-
-      <div class="app-footer">
-        <p>Версия 1.2.8 <label style="margin-left: 10px; cursor: pointer; color: var(--text-muted);"><input type="checkbox" id="checkbox-debug" style="accent-color: var(--accent);"> Дебаг-логи</label></p>
-        <div class="footer-actions">
-          <button id="btn-open-connections" class="btn-text" style="color: var(--accent);">📊 Монитор подключений</button>
-          <span style="color: var(--border);">|</span>
-          <button id="btn-reset-network" class="btn-text">Сбросить сетевые настройки</button>
-        </div>
-      </div>
-
-    </main>
-
-    <!-- Скрытое модальное окно UAC -->
+    <!-- Модальное окно UAC -->
     <div id="uac-modal" class="modal-overlay hidden">
       <div class="modal-content">
-        <h3>Требуются права администратора</h3>
-        <p>Для создания системного VPN-туннеля (режим TUN) приложению необходимы права администратора. Windows покажет запрос UAC.</p>
+        <h3 class="modal-title-warn">Требуются права администратора</h3>
+        <p class="modal-desc">Для создания системного VPN-туннеля (режим TUN) приложению необходимы права администратора. Windows покажет запрос UAC.</p>
         <div class="modal-actions">
-          <button id="btn-relaunch-admin" class="btn btn-connect">Перезапустить как Админ</button>
-          <button id="btn-cancel-modal" class="btn-text">Отмена</button>
+          <button id="btn-cancel-modal" class="btn-ghost modal-btn-cancel" type="button">Отмена</button>
+          <button id="btn-relaunch-admin" class="btn btn-connect" type="button">Перезапустить как Админ</button>
         </div>
       </div>
     </div>
@@ -196,39 +321,39 @@
       <div class="modal-content">
         <h3 id="mass-import-title">Массовый импорт</h3>
         <p class="rule-hint">Вставьте список (каждый элемент с новой строки). Можно вставлять домены, ссылки или правила.</p>
-        <textarea id="mass-import-text" rows="10" class="vless-input" placeholder="youtube.com&#10;netflix.com"></textarea>
-        <div class="modal-actions" style="margin-top: 15px;">
-          <button id="btn-mass-import-apply" class="btn btn-connect">Импортировать</button>
-          <button id="btn-mass-import-cancel" class="btn-text">Отмена</button>
+        <textarea id="mass-import-text" rows="9" class="vless-input" placeholder="youtube.com&#10;netflix.com"></textarea>
+        <div class="modal-actions">
+          <button id="btn-mass-import-cancel" class="btn-ghost modal-btn-cancel" type="button">Отмена</button>
+          <button id="btn-mass-import-apply" class="btn btn-connect" type="button">Импортировать</button>
         </div>
       </div>
     </div>
 
     <!-- Модальное окно диспетчера процессов -->
     <div id="process-picker-modal" class="modal-overlay hidden">
-      <div class="modal-content" style="max-width: 500px;">
+      <div class="modal-content modal-wide">
         <h3>Диспетчер процессов</h3>
         <p class="rule-hint">Выберите запущенное приложение для маршрутизации через VPN.</p>
-        <input type="text" id="process-search" class="rule-input" placeholder="Поиск (например: telegram)..." style="margin-bottom: 10px;">
-        <div id="process-list" class="rules-list" style="max-height: 300px; overflow-y: auto;">
+        <input type="text" id="process-search" class="rule-input" placeholder="Поиск (например: telegram)...">
+        <div id="process-list" class="rules-list modal-process-list">
           <!-- Процессы будут загружены сюда -->
         </div>
-        <div class="modal-actions" style="margin-top: 15px;">
-          <button id="btn-process-picker-cancel" class="btn-text">Отмена</button>
+        <div class="modal-actions">
+          <button id="btn-process-picker-cancel" class="btn-ghost modal-btn-cancel" type="button">Закрыть</button>
         </div>
       </div>
     </div>
 
     <!-- Модальное окно профиля подключения -->
     <div id="profile-modal" class="modal-overlay hidden">
-      <div class="modal-content" style="max-width: 600px;">
+      <div class="modal-content modal-wide">
         <h3 id="profile-modal-title">Новый профиль</h3>
-        <div class="input-block" style="margin-bottom: 15px;">
-          <label class="input-label">Имя профиля</label>
+        <div class="input-block">
+          <label class="section-label" for="profile-name">Имя профиля</label>
           <input type="text" id="profile-name" class="rule-input" placeholder="Мой сервер">
         </div>
         <div class="input-block">
-          <label class="input-label">Ссылка подключения (VLESS / Hysteria)</label>
+          <label class="section-label" for="profile-url">Ссылка подключения (VLESS / Hysteria)</label>
           <textarea
             id="profile-url"
             class="vless-input"
@@ -238,13 +363,12 @@
             autocomplete="off"
           ></textarea>
         </div>
-        <p id="profile-error" class="log-error" role="alert"></p>
-        <div class="modal-actions" style="margin-top: 20px;">
-          <button id="btn-save-profile" class="btn btn-connect">Сохранить</button>
-          <button id="btn-cancel-profile" class="btn-text">Отмена</button>
+        <p id="profile-error" class="log-error modal-error" role="alert"></p>
+        <div class="modal-actions">
+          <button id="btn-cancel-profile" class="btn-ghost modal-btn-cancel" type="button">Отмена</button>
+          <button id="btn-save-profile" class="btn btn-connect" type="button">Сохранить</button>
         </div>
       </div>
     </div>
   </body>
 </html>
-
