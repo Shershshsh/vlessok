@@ -73,6 +73,10 @@ impl RuleSets {
     }
 }
 
+fn is_required(rule: &str) -> bool {
+    !matches!(rule, "telegram_combo" | "discord_combo")
+}
+
 pub fn apply(
     route: &mut Vec<Value>,
     rules: Option<&RoutingRules>,
@@ -112,6 +116,9 @@ pub fn apply(
             Some(list) if list.path(dir).is_file() => {
                 registry.add(&list.tag, &list.path(dir), "binary")?;
                 list.tag
+            }
+            Some(list) if is_required(rule) => {
+                return Err(format!("Обязательный список недоступен: {}", list.tag));
             }
             None if dir.join("inside.json").is_file() => {
                 registry.add("inside-pack", &dir.join("inside.json"), "source")?;
@@ -153,10 +160,7 @@ fn geo_lists(rules: &RoutingRules) -> Result<Vec<(GeoList, bool)>, String> {
     if rules.routing_mode == RoutingMode::Rule {
         for rule in &rules.geo_rules {
             if let Some(list) = GeoList::from_rule(rule)? {
-                lists.push((
-                    list,
-                    !matches!(rule.as_str(), "telegram_combo" | "discord_combo"),
-                ));
+                lists.push((list, is_required(rule)));
             }
         }
     }
@@ -244,4 +248,24 @@ fn download(dir: &Path, list: &GeoList) -> Result<(), String> {
     candidate.as_file().sync_all().map_err(|e| e.to_string())?;
     candidate.persist(path).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_manual_list_cannot_be_omitted_from_a_generated_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rules = RoutingRules {
+            geo_rules: vec!["telegram_combo".into()],
+            ..RoutingRules::default()
+        };
+        let build = |rules: &RoutingRules| apply(&mut Vec::new(), Some(rules), dir.path());
+        assert!(build(&rules).is_ok());
+        rules.geo_rules.push("geosite:telegram".into());
+        assert!(matches!(build(&rules), Err(error) if error.contains("geosite-telegram")));
+        rules.routing_mode = RoutingMode::Global;
+        assert!(build(&rules).is_ok());
+    }
 }

@@ -73,7 +73,7 @@ pub fn normalize_port_hopping_url(raw_url: &str) -> Result<(String, Vec<String>)
     let after_scheme = &raw_url[after_scheme_idx..];
 
     let auth_len = after_scheme
-        .find(|c| c == '/' || c == '?' || c == '#')
+        .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..auth_len];
 
@@ -128,13 +128,13 @@ fn parse_alpn(params: &HashMap<String, String>) -> Option<Vec<String>> {
     if list.is_empty() { None } else { Some(list) }
 }
 
-struct ParsedProfile {
+pub(crate) struct ParsedProfile {
     server: String,
     outbound: Value,
-    uses_xray: bool,
+    pub(crate) uses_xray: bool,
 }
 
-fn parse_profile(url: &str) -> Result<ParsedProfile, String> {
+pub(crate) fn parse_profile(url: &str) -> Result<ParsedProfile, String> {
     let (normalized, ports) = normalize_port_hopping_url(url.trim())?;
     let parsed = Url::parse(&normalized).map_err(|e| format!("Не удалось разобрать URL: {e}"))?;
     let server = parsed.host_str().ok_or("Адрес сервера не найден в URL")?
@@ -161,7 +161,14 @@ pub fn parse_proxy_url(
     routing_rules: Option<&RoutingRules>,
     app_data_dir: &Path,
 ) -> Result<ProxyConfig, String> {
-    let profile = parse_profile(url_str)?;
+    build_proxy_config(parse_profile(url_str)?, routing_rules, app_data_dir)
+}
+
+pub(crate) fn build_proxy_config(
+    profile: ParsedProfile,
+    routing_rules: Option<&RoutingRules>,
+    app_data_dir: &Path,
+) -> Result<ProxyConfig, String> {
     if profile.uses_xray {
         let xray_config =
             build_xray_config(profile.outbound, &profile.server, routing_rules, app_data_dir)?;
@@ -780,7 +787,7 @@ fn parse_hysteria2(
         "server_name": sni,
         "insecure": insecure
     });
-    if let Some(alpn) = parse_alpn(&params) {
+    if let Some(alpn) = parse_alpn(params) {
         tls_obj["alpn"] = json!(alpn);
     }
 
@@ -1142,7 +1149,7 @@ mod tests {
     #[test]
     fn test_valid_vless_url_parses_ok() {
         let app_dir = Path::new("");
-        let result = parse_proxy_url(TEST_VLESS_URL, None, &app_dir);
+        let result = parse_proxy_url(TEST_VLESS_URL, None, app_dir);
         assert!(result.is_ok());
         if let Ok(ProxyConfig::Xray(xray_config)) = result {
             assert!(xray_config.contains("192.168.1.1"));
@@ -1162,7 +1169,7 @@ mod tests {
     #[test]
     fn test_vless_xhttp_parses_to_xray_native() {
         let app_dir = Path::new("");
-        let result = parse_proxy_url(TEST_XHTTP_URL, None, &app_dir);
+        let result = parse_proxy_url(TEST_XHTTP_URL, None, app_dir);
         assert!(result.is_ok());
         if let Ok(ProxyConfig::Xray(xray_config)) = result {
             assert!(xray_config.contains("xhttp"));
@@ -1182,7 +1189,7 @@ mod tests {
         let app_dir = Path::new("");
         let url = "vless://550e8400-e29b-41d4-a716-446655440000@vpn.example.com:443\
             ?type=xhttp&path=%2Fstream&mode=stream-up&security=tls&sni=vpn.example.com#XhttpTls";
-        let result = parse_proxy_url(url, None, &app_dir);
+        let result = parse_proxy_url(url, None, app_dir);
         assert!(result.is_ok());
         if let Ok(ProxyConfig::Xray(xray_config)) = result {
             assert!(xray_config.contains("\"stream-up\""));
@@ -1200,7 +1207,7 @@ mod tests {
         let app_dir = Path::new("");
         let url = "vless://550e8400-e29b-41d4-a716-446655440000@vpn.splithttp.com:443\
             ?type=splithttp&path=%2Fsplit&security=tls&sni=vpn.splithttp.com#SplitHttp";
-        let result = parse_proxy_url(url, None, &app_dir);
+        let result = parse_proxy_url(url, None, app_dir);
         assert!(result.is_ok());
         if let Ok(ProxyConfig::Xray(xray_config)) = result {
             assert!(xray_config.contains("xhttp"));
@@ -1216,7 +1223,7 @@ mod tests {
         let app_dir = Path::new("");
         let ws_url = "vless://550e8400-e29b-41d4-a716-446655440000@1.2.3.4:443\
             ?type=ws&path=%2Fmyws&host=example.com&security=tls&sni=example.com#WsNode";
-        let ws_res = parse_proxy_url(ws_url, None, &app_dir);
+        let ws_res = parse_proxy_url(ws_url, None, app_dir);
         assert!(ws_res.is_ok());
         if let Ok(ProxyConfig::SingBox(cfg)) = ws_res {
             assert!(cfg.contains("\"type\": \"ws\""));
@@ -1226,7 +1233,7 @@ mod tests {
 
         let grpc_url = "vless://550e8400-e29b-41d4-a716-446655440000@1.2.3.4:443\
             ?type=grpc&serviceName=my-service&security=tls&sni=example.com#GrpcNode";
-        let grpc_res = parse_proxy_url(grpc_url, None, &app_dir);
+        let grpc_res = parse_proxy_url(grpc_url, None, app_dir);
         assert!(grpc_res.is_ok());
         if let Ok(ProxyConfig::SingBox(cfg)) = grpc_res {
             assert!(cfg.contains("\"type\": \"grpc\""));
@@ -1240,7 +1247,7 @@ mod tests {
         let app_dir = Path::new("");
         let url = "vless://550e8400-e29b-41d4-a716-446655440000@[2606:4700:4700::1111]:443\
             ?security=reality&pbk=testPublicKey123456789012345678901234567890&sni=cloudflare.com#Ipv6Node";
-        let result = parse_proxy_url(url, None, &app_dir);
+        let result = parse_proxy_url(url, None, app_dir);
         assert!(result.is_ok());
         if let Ok(ProxyConfig::Xray(xray_config)) = result {
             assert!(xray_config.contains("2606:4700:4700::1111/128"));
@@ -1254,7 +1261,7 @@ mod tests {
     #[test]
     fn test_hysteria2_parses_ok() {
         let app_dir = Path::new("");
-        let result = parse_proxy_url(TEST_HYSTERIA2_URL, None, &app_dir);
+        let result = parse_proxy_url(TEST_HYSTERIA2_URL, None, app_dir);
         assert!(result.is_ok());
         if let Ok(ProxyConfig::SingBox(json_str)) = result {
             assert!(json_str.contains("\"type\": \"hysteria2\""));
@@ -1271,7 +1278,7 @@ mod tests {
     #[test]
     fn test_hy2_short_scheme_parses_ok() {
         let app_dir = Path::new("");
-        let result = parse_proxy_url(TEST_HY2_SHORT_URL, None, &app_dir);
+        let result = parse_proxy_url(TEST_HY2_SHORT_URL, None, app_dir);
         assert!(result.is_ok());
         if let Ok(ProxyConfig::SingBox(json_str)) = result {
             assert!(json_str.contains("\"type\": \"hysteria2\""));
@@ -1287,7 +1294,7 @@ mod tests {
     fn test_hy2_percent_encoded_and_default_port() {
         let app_dir = Path::new("");
         let url = "hy2://pass%20with%20spaces%21@vpn.myhost.com#NoPortSpecified";
-        let result = parse_proxy_url(url, None, &app_dir);
+        let result = parse_proxy_url(url, None, app_dir);
         assert!(result.is_ok());
         if let Ok(ProxyConfig::SingBox(json_str)) = result {
             assert!(json_str.contains("\"server_port\": 443"));
@@ -1299,7 +1306,7 @@ mod tests {
     #[test]
     fn test_hysteria1_parses_ok() {
         let app_dir = Path::new("");
-        let result = parse_proxy_url(TEST_HYSTERIA1_URL, None, &app_dir);
+        let result = parse_proxy_url(TEST_HYSTERIA1_URL, None, app_dir);
         assert!(result.is_ok());
         if let Ok(ProxyConfig::SingBox(json_str)) = result {
             assert!(json_str.contains("\"type\": \"hysteria\""));
@@ -1316,20 +1323,21 @@ mod tests {
     fn test_invalid_uuid_returns_error() {
         let app_dir = Path::new("");
         let bad_url = "vless://not-a-uuid@1.2.3.4:443?sni=x.com&pbk=key";
-        let result = parse_proxy_url(bad_url, None, &app_dir);
+        let result = parse_proxy_url(bad_url, None, app_dir);
         assert!(result.is_err());
     }
 
     #[test]
     fn test_custom_routing_rules() {
         let app_dir = Path::new("");
-        let mut rules = RoutingRules::default();
-        rules.routing_mode = RoutingMode::Rule;
-        rules.domains = vec!["custom.domain.com".to_string()];
-        rules.processes = vec!["customapp.exe".to_string()];
-        rules.geo_rules = vec!["telegram_combo".to_string(), "discord_combo".to_string()];
+        let rules = RoutingRules {
+            routing_mode: RoutingMode::Rule,
+            domains: vec!["custom.domain.com".to_string()],
+            processes: vec!["customapp.exe".to_string()],
+            geo_rules: vec!["telegram_combo".to_string(), "discord_combo".to_string()],
+        };
 
-        let result = parse_proxy_url(TEST_VLESS_URL, Some(&rules), &app_dir);
+        let result = parse_proxy_url(TEST_VLESS_URL, Some(&rules), app_dir);
         assert!(result.is_ok());
         if let Ok(ProxyConfig::Xray(xray_config)) = result {
             assert!(xray_config.contains("domain:custom.domain.com"));
@@ -1348,20 +1356,21 @@ mod tests {
     fn test_xray_native_tun_config_with_rules_and_probe() {
         let dir = tempfile::tempdir().unwrap();
         crate::russia_pack::ensure_base(dir.path()).unwrap();
-        let mut rules = RoutingRules::default();
-        rules.routing_mode = RoutingMode::Rule;
-        rules.domains = vec!["custom.domain.com".to_string()];
-        rules.processes = vec!["customapp.exe".to_string()];
-        rules.geo_rules = [
-            "russia_pack",
-            "telegram_combo",
-            "discord_combo",
-            "geosite:youtube",
-            "geoip:ru",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+        let rules = RoutingRules {
+            routing_mode: RoutingMode::Rule,
+            domains: vec!["custom.domain.com".to_string()],
+            processes: vec!["customapp.exe".to_string()],
+            geo_rules: [
+                "russia_pack",
+                "telegram_combo",
+                "discord_combo",
+                "geosite:youtube",
+                "geoip:ru",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        };
 
         for url in [TEST_VLESS_URL, TEST_XHTTP_URL] {
             let ProxyConfig::Xray(generated) =
@@ -1478,7 +1487,7 @@ mod tests {
         let app_dir = Path::new("");
 
         let url_auth = "hy2://pass@1.2.3.4:20000-30000?sni=example.com#Hop1";
-        let res_auth = parse_proxy_url(url_auth, None, &app_dir).unwrap();
+        let res_auth = parse_proxy_url(url_auth, None, app_dir).unwrap();
         if let ProxyConfig::SingBox(json_str) = res_auth {
             assert!(json_str.contains("\"server_ports\""), "Должен быть server_ports");
             assert!(json_str.contains("20000:30000"), "Диапазон должен быть в формате 20000:30000");
@@ -1489,7 +1498,7 @@ mod tests {
         }
 
         let url_mport = "hy2://pass@[2606:4700::1]:443?mport=443,20000-30000&sni=example.com#Hop2";
-        let res_mport = parse_proxy_url(url_mport, None, &app_dir).unwrap();
+        let res_mport = parse_proxy_url(url_mport, None, app_dir).unwrap();
         if let ProxyConfig::SingBox(json_str) = res_mport {
             assert!(json_str.contains("443:443"));
             assert!(json_str.contains("20000:30000"));
@@ -1505,7 +1514,7 @@ mod tests {
         let app_dir = Path::new("");
         let url = "vless://550e8400-e29b-41d4-a716-446655440000@vpn.example.com:443\
             ?type=xhttp&path=%2Fstream&security=tls&sni=vpn.example.com&insecure=1#BadTls";
-        let result = parse_proxy_url(url, None, &app_dir);
+        let result = parse_proxy_url(url, None, app_dir);
         assert!(result.is_err(), "insecure=1 без pcs должен возвращать понятную ошибку");
     }
 
@@ -1514,12 +1523,12 @@ mod tests {
         let app_dir = Path::new("");
         let url = "vless://550e8400-e29b-41d4-a716-446655440000@1.2.3.4:443\
             ?type=xhttp&path=%2Fstream&security=none#PublicPlaintext";
-        let result = parse_proxy_url(url, None, &app_dir);
+        let result = parse_proxy_url(url, None, app_dir);
         assert!(result.is_err(), "security=none до публичного адреса должен возвращать ошибку");
 
         let local_url = "vless://550e8400-e29b-41d4-a716-446655440000@127.0.0.1:8443\
             ?type=xhttp&path=%2Fstream&security=none#LocalPlaintext";
-        let local_res = parse_proxy_url(local_url, None, &app_dir);
+        let local_res = parse_proxy_url(local_url, None, app_dir);
         assert!(local_res.is_ok(), "security=none для localhost/127.0.0.1 должен работать");
         if let Ok(ProxyConfig::Xray(xray_config)) = local_res {
             assert!(validate_with_xray(&xray_config));
@@ -1531,7 +1540,7 @@ mod tests {
         let app_dir = Path::new("");
         let url = "vless://550e8400-e29b-41d4-a716-446655440000@1vpn.example.com:443\
             ?security=tls&sni=1vpn.example.com&alpn=h2,http/1.1&insecure=1#DigitDomain";
-        let result = parse_proxy_url(url, None, &app_dir).unwrap();
+        let result = parse_proxy_url(url, None, app_dir).unwrap();
         if let ProxyConfig::SingBox(cfg) = result {
             assert!(!cfg.contains("1vpn.example.com/32"), "Домен с цифры не должен считаться IP");
             assert!(cfg.contains("\"alpn\""));
@@ -1547,7 +1556,7 @@ mod tests {
         let app_dir = Path::new("");
         let url = "vless://550e8400-e29b-41d4-a716-446655440000@vpn.example.com:443\
             ?type=xhttp&path=%2Fx&security=tls&sni=vpn.example.com&alpn=h2&extra=%7B%22scMaxEachPostBytes%22%3A1000000%7D#ExtraTest";
-        let result = parse_proxy_url(url, None, &app_dir).unwrap();
+        let result = parse_proxy_url(url, None, app_dir).unwrap();
         if let ProxyConfig::Xray(xray_config) = result {
             assert!(xray_config.contains("scMaxEachPostBytes"), "extra JSON должен попадать в xhttpSettings");
             assert!(xray_config.contains("\"alpn\""), "alpn должен попадать в tlsSettings");
@@ -1563,7 +1572,7 @@ mod tests {
         let url = "vless://550e8400-e29b-41d4-a716-446655440000@203.0.113.10:443\
             ?security=reality&encryption=none&pbk=m_mns0ruOahUd76-Lw4Tce_LXZ-mESpYpj0l2Hsa0AE\
             &fp=chrome&sni=www.microsoft.com&sid=a8c1452a1f5099b2#vless-reality";
-        let result = parse_proxy_url(url, None, &app_dir).unwrap();
+        let result = parse_proxy_url(url, None, app_dir).unwrap();
         if let ProxyConfig::Xray(xray_config) = result {
             let v: serde_json::Value = serde_json::from_str(&xray_config).unwrap();
             let stream = &v["outbounds"][0]["streamSettings"];
@@ -1588,7 +1597,7 @@ mod tests {
             ?type=grpc&security=reality&serviceName=mygrpc&mode=multi&authority=auth.example.com\
             &pbk=m_mns0ruOahUd76-Lw4Tce_LXZ-mESpYpj0l2Hsa0AE&sni=www.microsoft.com&sid=abcdef12\
             &flow=xtls-rprx-vision#GrpcReality";
-        let result = parse_proxy_url(url, None, &app_dir).unwrap();
+        let result = parse_proxy_url(url, None, app_dir).unwrap();
         if let ProxyConfig::Xray(xray_config) = result {
             let v: serde_json::Value = serde_json::from_str(&xray_config).unwrap();
             let stream = &v["outbounds"][0]["streamSettings"];
@@ -1609,7 +1618,7 @@ mod tests {
         let app_dir = Path::new("");
         let url = "vless://550e8400-e29b-41d4-a716-446655440000@203.0.113.10:443\
             ?security=reality&sni=www.microsoft.com#NoPbk";
-        let result = parse_proxy_url(url, None, &app_dir);
+        let result = parse_proxy_url(url, None, app_dir);
         assert!(result.is_err(), "Отсутствие pbk при security=reality должно возвращать ошибку");
     }
 
@@ -1618,7 +1627,7 @@ mod tests {
         let app_dir = Path::new("");
         let url = "vless://550e8400-e29b-41d4-a716-446655440000@vpn.example.com:443\
             ?type=tcp&security=tls&sni=vpn.example.com#TlsTcp";
-        let result = parse_proxy_url(url, None, &app_dir).unwrap();
+        let result = parse_proxy_url(url, None, app_dir).unwrap();
         if let ProxyConfig::SingBox(cfg) = result {
             assert!(cfg.contains("\"type\": \"vless\""));
             assert!(validate_with_singbox(&cfg));

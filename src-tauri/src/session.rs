@@ -1,5 +1,8 @@
+mod dns_probe;
+
+use self::dns_probe::DnsProbe;
 use crate::config::{self, ProxyConfig};
-use crate::core_process::{CoreProcess, Signals};
+use crate::core_process::{CoreProcess, CoreSession, Signals};
 use crate::network::{self, Network, TunAdapter};
 use crate::routing::{RoutingMode, RoutingRules};
 use crate::{singbox, xray};
@@ -248,10 +251,12 @@ impl Worker {
         if let Err(error) = self.network().and_then(Network::restore_dns) {
             self.publish(0, Phase::Failed, "dns_restore", error);
         }
-        match network::cleanup_stale_tuns() {
-            Ok(count) if count > 0 => log::info!("Удалено устаревших TUN-адаптеров: {count}"),
-            Ok(_) => {}
-            Err(error) => log::warn!("Очистка устаревших TUN-адаптеров: {error}"),
+        if self.network.is_ok() {
+            match network::cleanup_stale_tuns() {
+                Ok(count) if count > 0 => log::info!("Удалено устаревших TUN-адаптеров: {count}"),
+                Ok(_) => {}
+                Err(error) => log::warn!("Очистка устаревших TUN-адаптеров: {error}"),
+            }
         }
         loop {
             match requests.recv_timeout(Duration::from_millis(300)) {
@@ -382,8 +387,8 @@ impl Worker {
         let network = self.network()?;
         network.restore_dns()?;
         crate::russia_pack::ensure_base(&self.dir)?;
-        let parsed = config::parse_proxy_url(&attempt.url, Some(&attempt.rules), &self.dir)?;
-        if matches!(parsed, ProxyConfig::SingBox(_)) {
+        let profile = config::parse_profile(&attempt.url)?;
+        if !profile.uses_xray {
             let (required, optional) = crate::rule_sets::missing(&self.dir, &attempt.rules)?;
             if !required.is_empty() {
                 crate::rule_sets::update(&self.dir, &attempt.rules);
@@ -401,6 +406,7 @@ impl Worker {
                 );
             }
         }
+        let parsed = config::build_proxy_config(profile, Some(&attempt.rules), &self.dir)?;
         cancelled(&self.epoch, attempt.epoch)?;
         if network::tun_adapter(TUN_NAME)?.is_some() {
             let _ = network::cleanup_stale_tuns();
@@ -415,7 +421,14 @@ impl Worker {
             UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("Порт проверки DNS: {e}"))?;
         let dns_address = dns_socket.local_addr().map_err(|e| e.to_string())?;
         let probe = DnsProbe::new(dns_address, u16::from_be_bytes([entropy[12], entropy[13]]))?;
-        let tun_mtu = network::detect_tun_mtu(TUN_NAME);
+        let session = CoreSession {
+            id,
+            tun_name: TUN_NAME,
+            tun_mtu: network::detect_tun_mtu(TUN_NAME),
+            dns_port: dns_address.port(),
+            signals: attempt.signals.clone(),
+        };
+        cancelled(&self.epoch, attempt.epoch)?;
 
         let monitor = match parsed {
             ProxyConfig::SingBox(singbox_json) => {
@@ -430,13 +443,9 @@ impl Worker {
                 attempt.core_name = "sing-box";
                 attempt.core = Some(singbox::spawn(
                     config,
-                    id,
-                    TUN_NAME,
-                    tun_mtu,
+                    session,
                     &address.to_string(),
                     &secret,
-                    dns_address.port(),
-                    attempt.signals.clone(),
                 )?);
                 Monitor::ClashApi { address, secret }
             }
@@ -449,12 +458,8 @@ impl Worker {
                 attempt.core_name = "Xray";
                 attempt.core = Some(xray::spawn(
                     config,
-                    id,
-                    TUN_NAME,
-                    tun_mtu,
-                    dns_address.port(),
+                    session,
                     probe.domain(),
-                    attempt.signals.clone(),
                     connections.clone(),
                 )?);
                 Monitor::XrayEvents(connections)
@@ -797,68 +802,6 @@ fn wait_for_core(
             return Err(format!("таймаут через {} с", timeout.as_secs()));
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-struct DnsProbe {
-    domain: String,
-    address: SocketAddr,
-    packet: Vec<u8>,
-    id: u16,
-}
-
-impl DnsProbe {
-    fn new(address: SocketAddr, id: u16) -> Result<Self, String> {
-        let domain =
-            std::env::var("VLESSOK_DNS_PROBE_NAME").unwrap_or_else(|_| "example.com".into());
-        let name = domain.trim_end_matches('.');
-        if name.len() > 253 {
-            return Err("Проверка DNS: слишком длинное имя".into());
-        }
-        let mut packet = vec![0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-        for label in name.split('.') {
-            if label.is_empty()
-                || label.len() > 63
-                || !label
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-            {
-                return Err("Проверка DNS: некорректное имя".into());
-            }
-            packet.push(label.len() as u8);
-            packet.extend(label.bytes());
-        }
-        packet.extend([0, 0, 1, 0, 1]); // root, A, IN
-        Ok(Self {
-            domain: name.to_owned(),
-            address,
-            packet,
-            id,
-        })
-    }
-
-    fn domain(&self) -> &str {
-        &self.domain
-    }
-
-    fn check(&mut self) -> (u16, bool) {
-        self.id = self.id.wrapping_add(1);
-        let id = self.id.to_be_bytes();
-        self.packet[..2].copy_from_slice(&id);
-        let exchange = || -> std::io::Result<bool> {
-            let socket = UdpSocket::bind("127.0.0.1:0")?;
-            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
-            socket.connect(self.address)?;
-            socket.send(&self.packet)?;
-            let mut answer = [0; 4096];
-            let len = socket.recv(&mut answer)?;
-            Ok(len > self.packet.len()
-                && answer[..2] == id
-                && answer[2] & 0x82 == 0x80
-                && answer[3] & 0x0f == 0
-                && u16::from_be_bytes([answer[6], answer[7]]) > 0)
-        };
-        (self.id, exchange().unwrap_or(false))
     }
 }
 

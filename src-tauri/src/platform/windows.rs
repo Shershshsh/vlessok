@@ -40,19 +40,16 @@ impl ProcessJob {
             limit_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 
             // Применяем настройки к Job Object
-            let result = SetInformationJobObject(
+            let job = Self { handle: job_handle };
+            SetInformationJobObject(
                 job_handle,
                 JobObjectExtendedLimitInformation,
                 &limit_info as *const _ as *const std::ffi::c_void,
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            );
+            )
+            .map_err(|error| format!("Ошибка SetInformationJobObject: {error}"))?;
 
-            if result.is_err() {
-                let _ = CloseHandle(job_handle);
-                return Err(format!("Ошибка SetInformationJobObject: {}", result.unwrap_err()));
-            }
-
-            Ok(ProcessJob { handle: job_handle })
+            Ok(job)
         }
     }
 
@@ -65,13 +62,8 @@ impl ProcessJob {
             let process_handle = HANDLE(raw_handle as _);
 
             // Привязываем процесс к Job Object
-            let result = AssignProcessToJobObject(self.handle, process_handle);
-
-            if result.is_err() {
-                return Err(format!("Ошибка AssignProcessToJobObject: {}", result.unwrap_err()));
-            }
-
-            Ok(())
+            AssignProcessToJobObject(self.handle, process_handle)
+                .map_err(|error| format!("Ошибка AssignProcessToJobObject: {error}"))
         }
     }
 }

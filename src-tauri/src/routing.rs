@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -8,6 +9,42 @@ use std::path::Path;
 pub enum RoutingMode {
     Global,
     Rule,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleKind {
+    Domain,
+    Geo,
+    Process,
+}
+
+#[derive(Default, Serialize)]
+pub struct ImportSummary {
+    pub added: usize,
+    pub duplicates: usize,
+    pub invalid: usize,
+    pub first_error: Option<String>,
+}
+
+impl RuleKind {
+    fn normalize(self, input: &str) -> Result<String, String> {
+        match self {
+            Self::Domain => normalize_domain(input),
+            Self::Geo => {
+                let rule = input.trim().to_lowercase();
+                crate::rule_sets::GeoList::from_rule(&rule)?;
+                Ok(rule)
+            }
+            Self::Process => {
+                let name = input.trim();
+                if !name.to_ascii_lowercase().ends_with(".exe") {
+                    return Err("Имя процесса должно заканчиваться на '.exe'".into());
+                }
+                Ok(name.to_owned())
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -94,7 +131,7 @@ impl RoutingRules {
     }
 
     pub fn add_domain(&mut self, input: &str) -> Result<String, String> {
-        let domain = normalize_domain(input)?;
+        let domain = RuleKind::Domain.normalize(input)?;
         if self.domains.contains(&domain) {
             return Err(format!("Домен '{}' уже в списке", domain));
         }
@@ -107,13 +144,36 @@ impl RoutingRules {
     }
 
     pub fn add_geo_rule(&mut self, input: &str) -> Result<String, String> {
-        let rule = input.trim().to_lowercase();
-        crate::rule_sets::GeoList::from_rule(&rule)?;
+        let rule = RuleKind::Geo.normalize(input)?;
         if self.geo_rules.contains(&rule) {
             return Err(format!("Правило '{}' уже в списке", rule));
         }
         self.geo_rules.push(rule.clone());
         Ok(rule)
+    }
+
+    pub fn import(&mut self, kind: RuleKind, entries: Vec<String>) -> ImportSummary {
+        let target = match kind {
+            RuleKind::Domain => &mut self.domains,
+            RuleKind::Geo => &mut self.geo_rules,
+            RuleKind::Process => &mut self.processes,
+        };
+        let mut seen: HashSet<_> = target.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let mut summary = ImportSummary::default();
+        for entry in entries {
+            match kind.normalize(&entry) {
+                Ok(value) if seen.insert(value.to_ascii_lowercase()) => {
+                    target.push(value);
+                    summary.added += 1;
+                }
+                Ok(_) => summary.duplicates += 1,
+                Err(error) => {
+                    summary.invalid += 1;
+                    summary.first_error.get_or_insert(error);
+                }
+            }
+        }
+        summary
     }
 
     pub fn validated(input: Self) -> Result<Self, String> {
@@ -123,22 +183,13 @@ impl RoutingRules {
             geo_rules: Vec::new(),
             processes: Vec::new(),
         };
-        for domain in input.domains {
-            let domain = normalize_domain(&domain)?;
-            if !rules.domains.contains(&domain) {
-                rules.domains.push(domain);
-            }
-        }
-        for rule in input.geo_rules {
-            let rule = rule.trim().to_lowercase();
-            if !rules.geo_rules.contains(&rule) {
-                rules.add_geo_rule(&rule)?;
-            }
-        }
-        for process in input.processes {
-            let process = process.trim();
-            if !rules.processes.iter().any(|name| name.eq_ignore_ascii_case(process)) {
-                rules.add_process(process)?;
+        for (kind, entries) in [
+            (RuleKind::Domain, input.domains),
+            (RuleKind::Geo, input.geo_rules),
+            (RuleKind::Process, input.processes),
+        ] {
+            if let Some(error) = rules.import(kind, entries).first_error {
+                return Err(error);
             }
         }
         Ok(rules)
@@ -149,10 +200,7 @@ impl RoutingRules {
     }
 
     pub fn add_process(&mut self, input: &str) -> Result<String, String> {
-        let name = input.trim().to_string();
-        if !name.to_lowercase().ends_with(".exe") {
-            return Err("Имя процесса должно заканчиваться на '.exe'".into());
-        }
+        let name = RuleKind::Process.normalize(input)?;
         if self.processes.iter().any(|p| p.eq_ignore_ascii_case(&name)) {
             return Err(format!("Процесс '{}' уже в списке", name));
         }
@@ -190,7 +238,7 @@ pub fn normalize_domain(input: &str) -> Result<String, String> {
     }
 
     // 3. Срезаем всё после первого '/', '?' или '#'
-    if let Some(pos) = s.find(|c| c == '/' || c == '?' || c == '#') {
+    if let Some(pos) = s.find(['/', '?', '#']) {
         s = s[..pos].to_string();
     }
 
@@ -222,6 +270,24 @@ pub fn normalize_domain(input: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_keeps_valid_entries_in_order_and_reports_skips() {
+        let mut rules = RoutingRules::default();
+        rules.add_domain("one.test").unwrap();
+        let entries = ["https://www.ONE.test/path", "two.test", "bad", "TWO.TEST", "three.test"];
+        let result = rules.import(RuleKind::Domain, entries.map(str::to_owned).into());
+        assert_eq!((result.added, result.duplicates, result.invalid), (2, 2, 1));
+        assert!(result.first_error.is_some());
+        assert_eq!(rules.domains, ["one.test", "two.test", "three.test"]);
+        rules.import(RuleKind::Process, vec!["App.exe".into(), "APP.EXE".into()]);
+        assert_eq!(rules.processes, ["App.exe"]);
+        let geo = rules.import(RuleKind::Geo, vec!["RUSSIA_PACK".into(), "bad".into()]);
+        assert_eq!((geo.added, geo.duplicates, geo.invalid), (0, 1, 1));
+        assert_eq!(RoutingRules::validated(rules.clone()).unwrap(), rules);
+        rules.geo_rules.push("bad".into());
+        assert!(RoutingRules::validated(rules).is_err());
+    }
 
     #[test]
     fn test_normalize_domain() {

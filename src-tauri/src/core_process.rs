@@ -6,6 +6,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use tempfile::TempPath;
 
+pub struct CoreSession {
+    pub id: u64,
+    pub tun_name: &'static str,
+    pub tun_mtu: u32,
+    pub dns_port: u16,
+    pub signals: Signals,
+}
+
 pub struct CoreProcess {
     name: &'static str,
     child: Child,

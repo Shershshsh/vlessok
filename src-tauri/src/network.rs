@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -355,6 +355,81 @@ pub fn detect_tun_mtu(exclude_tun: &str) -> u32 {
     }
 }
 
+pub fn flush_dns() -> Result<(), String> {
+    powershell("Очистка DNS-кэша", "Clear-DnsClientCache", &[]).map(|_| ())
+}
+
+type PipeReader = std::thread::JoinHandle<std::io::Result<Vec<u8>>>;
+
+fn drain_pipe(mut pipe: impl Read + Send + 'static) -> PipeReader {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+fn powershell(step: &str, script: &str, env: &[(&str, &str)]) -> Result<String, String> {
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {script}"
+    );
+    let system_root = std::env::var_os("SystemRoot").ok_or("Каталог Windows не определён")?;
+    let mut command = std::process::Command::new(
+        PathBuf::from(system_root).join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child = command
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .envs(env.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{step}: {e}"))?;
+    // PowerShell может заполнить любой из каналов и заблокироваться до завершения.
+    let stdout = drain_pipe(child.stdout.take().unwrap());
+    let stderr = drain_pipe(child.stderr.take().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| format!("{step}: {e}"))? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{step}: PowerShell не завершился за 20 с"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let collect = |reader: PipeReader| -> Result<String, String> {
+        let bytes = reader
+            .join()
+            .map_err(|_| format!("{step}: сбой чтения вывода PowerShell"))?
+            .map_err(|e| format!("{step}: {e}"))?;
+        Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
+    };
+    let stdout = collect(stdout)?;
+    let stderr = collect(stderr)?;
+    if !status.success() {
+        if !stderr.is_empty() {
+            return Err(format!("{step}: {stderr}"));
+        }
+        let code = status
+            .code()
+            .map_or_else(|| "unknown".to_owned(), |code| code.to_string());
+        let detail = if stdout.is_empty() {
+            format!("PowerShell завершился с кодом {code}")
+        } else {
+            format!("PowerShell завершился с кодом {code}; {stdout}")
+        };
+        return Err(format!("{step}: {detail}"));
+    }
+    Ok(stdout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,69 +466,17 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn powershell_drains_both_pipes_before_exit() {
+        let script = "[Console]::Error.Write('e' * 131072); [Console]::Write('x' * 131072)";
+        let output = powershell("test-step", script, &[]).unwrap();
+        assert_eq!(output, "x".repeat(131072));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn powershell_non_zero_exit_without_stderr_reports_exit_code() {
         let error = powershell("test-step", "exit 3", &[]).unwrap_err();
         assert!(error.contains("test-step"), "unexpected error: {error}");
         assert!(error.contains('3'), "unexpected error: {error}");
     }
-}
-
-pub fn flush_dns() -> Result<(), String> {
-    powershell("Очистка DNS-кэша", "Clear-DnsClientCache", &[]).map(|_| ())
-}
-
-fn powershell(step: &str, script: &str, env: &[(&str, &str)]) -> Result<String, String> {
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {script}"
-    );
-    let system_root = std::env::var_os("SystemRoot").ok_or("Каталог Windows не определён")?;
-    let mut command = std::process::Command::new(
-        PathBuf::from(system_root).join("System32/WindowsPowerShell/v1.0/powershell.exe"),
-    );
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = command
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .envs(env.iter().copied())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{step}: {e}"))?;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while child
-        .try_wait()
-        .map_err(|e| format!("{step}: {e}"))?
-        .is_none()
-    {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("{step}: PowerShell не завершился за 20 с"));
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("{step}: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        if !stderr.is_empty() {
-            return Err(format!("{step}: {stderr}"));
-        }
-        let code = output
-            .status
-            .code()
-            .map_or_else(|| "unknown".to_owned(), |code| code.to_string());
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let detail = if stdout.is_empty() {
-            format!("PowerShell завершился с кодом {code}")
-        } else {
-            format!("PowerShell завершился с кодом {code}; {stdout}")
-        };
-        return Err(format!("{step}: {detail}"));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }

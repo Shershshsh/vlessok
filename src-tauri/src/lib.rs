@@ -251,7 +251,7 @@ fn measure_ping(url: &str) -> Result<u64, String> {
                 setsockopt(
                     SOCKET(sock.as_raw_socket() as usize),
                     IPPROTO_IP.0,
-                    IP_UNICAST_IF as i32,
+                    IP_UNICAST_IF,
                     Some(&if_bytes),
                 )
             };
@@ -361,6 +361,9 @@ fn update_rules<T>(
     let mut rules = state.routing_rules.lock().unwrap();
     let mut updated = rules.clone();
     let value = change(&mut updated)?;
+    if updated == *rules {
+        return Ok(value);
+    }
     updated.save(&dir)?;
     let refresh_lists = rules.geo_rules != updated.geo_rules || rules.routing_mode != updated.routing_mode;
     *rules = updated;
@@ -368,6 +371,16 @@ fn update_rules<T>(
         rule_sets::update(&dir, &rules);
     }
     Ok(value)
+}
+
+#[tauri::command]
+fn import_routing_rules(
+    kind: routing::RuleKind,
+    entries: Vec<String>,
+    state: State<'_, AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<routing::ImportSummary, String> {
+    update_rules(&state, &app_handle, |rules| Ok(rules.import(kind, entries)))
 }
 
 #[tauri::command]
@@ -510,7 +523,7 @@ fn get_process_icons_batched(process_names: Vec<String>, state: State<'_, AppSta
     for name in missing_names {
         // Найдём путь к exe для этого имени
         let mut exe_path = String::new();
-        for (_, process) in sys.processes() {
+        for process in sys.processes().values() {
             if let Some(pname) = process.name().to_str() {
                 if pname.to_lowercase() == name.to_lowercase() {
                     if let Some(path) = process.exe() {
@@ -586,10 +599,8 @@ fn get_process_icons_batched(process_names: Vec<String>, state: State<'_, AppSta
     }
 
     // Для тех, кого PowerShell не смог распарсить, ставим пустую строку в кэш
-    for (_path, name) in path_to_name {
-        if !cache.contains_key(&name) {
-            cache.insert(name, "".to_string());
-        }
+    for name in path_to_name.into_values() {
+        cache.entry(name).or_default();
     }
 
     result
@@ -683,6 +694,7 @@ pub fn run() {
             reset_network,
             get_current_external_ip,
             get_routing_rules,
+            import_routing_rules,
             set_routing_mode,
             add_domain_rule,
             remove_domain_rule,

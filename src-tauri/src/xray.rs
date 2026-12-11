@@ -1,4 +1,4 @@
-use crate::core_process::{resolve_binary, CoreProcess, Signals};
+use crate::core_process::{resolve_binary, CoreProcess, CoreSession, Signals};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::net::IpAddr;
@@ -13,12 +13,8 @@ pub type ConnectionLog = Arc<Mutex<VecDeque<Value>>>;
 
 pub fn spawn(
     config: Value,
-    session_id: u64,
-    tun_name: &str,
-    tun_mtu: u32,
-    dns_port: u16,
+    session: CoreSession,
     probe_domain: &str,
-    signals: Signals,
     connections: ConnectionLog,
 ) -> Result<CoreProcess, String> {
     let binary = resolve_binary("xray.exe")?;
@@ -27,16 +23,16 @@ pub fn spawn(
             return Err(format!("{asset} отсутствует рядом с xray.exe"));
         }
     }
-    let config = configure_session(config, tun_name, tun_mtu, dns_port, probe_domain);
+    let config = configure_session(
+        config, session.tun_name, session.tun_mtu, session.dns_port, probe_domain,
+    );
     CoreProcess::spawn(
         "Xray",
         &binary,
         RUN_ARGS,
         &config.to_string(),
-        session_id,
-        move |line| {
-            observe_line(line, &signals, &connections);
-        },
+        session.id,
+        move |line| observe_line(line, &session.signals, &connections),
     )
 }
 

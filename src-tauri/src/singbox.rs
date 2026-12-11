@@ -1,32 +1,28 @@
-use crate::core_process::{resolve_binary, CoreProcess, Signals};
+use crate::core_process::{resolve_binary, CoreProcess, CoreSession, Signals};
 use serde_json::{json, Value};
 
 const RUN_ARGS: &[&str] = &["run", "--disable-color", "-c"];
 
 pub fn spawn(
     config: Value,
-    session_id: u64,
-    tun_name: &str,
-    tun_mtu: u32,
+    session: CoreSession,
     controller: &str,
     secret: &str,
-    dns_port: u16,
-    signals: Signals,
 ) -> Result<CoreProcess, String> {
     let binary = resolve_binary("sing-box.exe")?;
     if !binary.with_file_name("wintun.dll").is_file() {
         return Err("wintun.dll отсутствует рядом с sing-box.exe".into());
     }
-    let config = configure_session(config, tun_name, tun_mtu, controller, secret, dns_port);
+    let config = configure_session(
+        config, session.tun_name, session.tun_mtu, controller, secret, session.dns_port,
+    );
     CoreProcess::spawn(
         "sing-box",
         &binary,
         RUN_ARGS,
         &config.to_string(),
-        session_id,
-        move |line| {
-            observe_line(line, &signals);
-        },
+        session.id,
+        move |line| observe_line(line, &session.signals),
     )
 }
 

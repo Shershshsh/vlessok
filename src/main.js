@@ -90,43 +90,58 @@ let currentRules = {
   processes: []
 };
 
-// Undo/Redo стэки
-let undoStack = [];
-let redoStack = [];
+// Снимки приходят из Rust и заменяются целиком. Записи выполняются по очереди,
+// чтобы быстрые правки и отмена всегда видели результат предыдущей команды.
+const undoStack = [];
+const redoStack = [];
+let rulesLoaded = false;
+let ruleQueue = Promise.resolve();
 
-function saveHistoryState() {
-  undoStack.push(JSON.parse(JSON.stringify(currentRules)));
-  if (undoStack.length > 50) undoStack.shift();
-  redoStack = [];
-}
+function changeRules(save, history = null) {
+  ruleQueue = ruleQueue.then(async () => {
+    if (!rulesLoaded && !await loadRoutingRules()) return;
+    const before = currentRules;
+    if (history && !history.length) return;
+    try {
+      if (await save() === false) return;
+    } catch (error) {
+      renderRoutingUI();
+      const duplicate = String(error).includes('уже в списке');
+      addLog(duplicate ? String(error) : `Ошибка сохранения правил · ${error}`, duplicate ? 'warn' : 'error');
+      return;
+    }
 
-async function applyState(state) {
-  try {
-    await invoke('set_all_routing_rules', { newRules: state });
+    // Меняем историю только после подтверждённой записи routing.json.
+    if (history) history.pop();
+    else redoStack.length = 0;
+    const destination = history === undoStack ? redoStack : undoStack;
+    destination.push(before);
+    if (destination.length > 50) destination.shift();
     await loadRoutingRules();
-    addLog('🔙 Изменения отменены/повторены', 'info');
     await autoReconnect();
-  } catch (err) {
-    addLog(`❌ Ошибка отмены: ${err}`, 'error');
-  }
+  });
+  return ruleQueue;
 }
 
-async function handleUndo() {
-  if (undoStack.length === 0) return;
-  const prevState = undoStack.pop();
-  redoStack.push(JSON.parse(JSON.stringify(currentRules)));
-  await applyState(prevState);
+function restoreRules(stack, message) {
+  return changeRules(async () => {
+    await invoke('set_all_routing_rules', { newRules: stack[stack.length - 1] });
+    addLog(message, 'info');
+  }, stack);
 }
 
-async function handleRedo() {
-  if (redoStack.length === 0) return;
-  const nextState = redoStack.pop();
-  undoStack.push(JSON.parse(JSON.stringify(currentRules)));
-  await applyState(nextState);
+function handleUndo() {
+  return restoreRules(undoStack, 'Изменение отменено');
+}
+
+function handleRedo() {
+  return restoreRules(redoStack, 'Изменение повторено');
 }
 
 window.addEventListener('keydown', (e) => {
-  const isInput = ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName);
+  const active = document.activeElement;
+  const isInput = active.isContentEditable || active.tagName === 'TEXTAREA' ||
+    (active.tagName === 'INPUT' && !['checkbox', 'radio', 'button'].includes(active.type));
 
   if (e.key === 'Escape') {
     ['mass-import-modal', 'process-picker-modal', 'uac-modal'].forEach(id => {
@@ -137,12 +152,13 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  if (e.ctrlKey && (e.key === 'z' || e.key === 'я')) {
+  const key = e.key.toLowerCase();
+  if (e.ctrlKey && (key === 'z' || key === 'я')) {
     if (isInput) return; // Пусть работает браузерный Ctrl-Z для текста
     e.preventDefault();
     if (e.shiftKey) handleRedo();
     else handleUndo();
-  } else if (e.ctrlKey && (e.key === 'y' || e.key === 'н')) {
+  } else if (e.ctrlKey && (key === 'y' || key === 'н')) {
     if (isInput) return;
     e.preventDefault();
     handleRedo();
@@ -343,7 +359,7 @@ function renderSession(status) {
       connectionStateSpan.className = 'info-value status-protected';
     }
   }
-  btnConnect.disabled = !['disconnected', 'failed'].includes(phase);
+  btnConnect.disabled = !profiles.length || !['disconnected', 'failed'].includes(phase);
   btnDisconnect.disabled = ['disconnected', 'stopping'].includes(phase);
   profileSelect.disabled = ['starting', 'stopping'].includes(phase);
   connectionInfo.classList.toggle('hidden', !['ready', 'degraded'].includes(phase));
@@ -450,9 +466,12 @@ async function loadRoutingRules() {
   try {
     currentRules = await invoke('get_routing_rules');
     renderRoutingUI();
+    rulesLoaded = true;
   } catch (err) {
+    rulesLoaded = false;
     addLog(`❌ Ошибка загрузки правил: ${err}`, 'error');
   }
+  return rulesLoaded;
 }
 
 function renderRoutingUI() {
@@ -483,9 +502,9 @@ function renderRoutingUI() {
   }
 
   // Рендер списков
-  renderList(listDomains, currentRules.domains, 'remove_domain_rule');
-  renderList(listGeo, currentRules.geo_rules, 'remove_geo_rule');
-  renderList(listProcesses, currentRules.processes, 'remove_process_rule');
+  renderList(listDomains, 'domains', 'remove_domain_rule', 'domain');
+  renderList(listGeo, 'geo_rules', 'remove_geo_rule', 'rule');
+  renderList(listProcesses, 'processes', 'remove_process_rule', 'process');
 
   // Обновление чекбоксов пресетов Geo
   if (presetGeoCheckboxes) {
@@ -495,10 +514,10 @@ function renderRoutingUI() {
   }
 }
 
-function renderList(container, items, removeCmd) {
+function renderList(container, field, removeCmd, argName) {
   if (!container) return;
   container.innerHTML = '';
-  items.forEach(item => {
+  currentRules[field].forEach(item => {
     const div = document.createElement('div');
     div.className = 'rule-item';
     
@@ -509,21 +528,10 @@ function renderList(container, items, removeCmd) {
     const btn = document.createElement('button');
     btn.className = 'rule-item-del';
     btn.innerHTML = '×';
-    btn.onclick = async () => {
-      saveHistoryState();
-      try {
-        let argName = removeCmd.split('_')[1];
-        if (removeCmd === 'remove_geo_rule') {
-          argName = 'rule';
-        }
-        await invoke(removeCmd, { [argName]: item });
-        await loadRoutingRules(); // перезагружаем после удаления
-        await autoReconnect();
-      } catch (err) {
-        addLog(`❌ Ошибка удаления: ${err}`, 'error');
-        undoStack.pop();
-      }
-    };
+    btn.onclick = () => changeRules(async () => {
+      if (!currentRules[field].includes(item)) return false;
+      await invoke(removeCmd, { [argName]: item });
+    });
 
     div.appendChild(span);
     div.appendChild(btn);
@@ -531,18 +539,13 @@ function renderList(container, items, removeCmd) {
   });
 }
 
-async function handleRoutingModeChange(e) {
-  const newMode = e.target.value;
-  try {
-    await invoke('set_routing_mode', { mode: newMode });
-    await loadRoutingRules();
-    addLog(`🔄 Режим маршрутизации изменён на: ${newMode === 'rule' ? 'ПРАВИЛО' : 'ГЛОБАЛЬНО'}`, 'info');
-    
-    // Если подключены, нужно переподключиться
-    await autoReconnect();
-  } catch (err) {
-    addLog(`❌ Ошибка смены режима маршрутизации: ${err}`, 'error');
-  }
+function handleRoutingModeChange(e) {
+  const mode = e.target.value;
+  return changeRules(async () => {
+    if (currentRules.routing_mode === mode) return false;
+    await invoke('set_routing_mode', { mode });
+    addLog(`Режим маршрутизации изменён на ${mode === 'rule' ? 'ПРАВИЛО' : 'ГЛОБАЛЬНО'}`, 'info');
+  });
 }
 
 function switchTab(tabId) {
@@ -568,84 +571,44 @@ async function autoReconnect() {
   }
 }
 
-async function addMultipleRules(text, addCmd, argName) {
-  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(l => l);
-  if (lines.length === 0) return;
-  
-  saveHistoryState();
-  let addedCount = 0;
-  for (const val of lines) {
-    try {
-      await invoke(addCmd, { [argName]: val });
-      addedCount++;
-    } catch (err) {
-      if (err.includes('уже в списке')) {
-        addLog(`⚠ Правило пропущено: ${err}`, 'warn');
-      } else {
-        console.warn(`Ошибка добавления ${val}:`, err);
-      }
-    }
-  }
-  
-  if (addedCount > 0) {
-    await loadRoutingRules();
-    addLog(`✅ Добавлено новых правил: ${addedCount}`, 'success');
-    await autoReconnect();
-  } else {
-    undoStack.pop(); // Ничего не добавлено
-  }
+function addMultipleRules(text, kind) {
+  const entries = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (!entries.length) return;
+  return changeRules(async () => {
+    const { added, duplicates, invalid, first_error } = await invoke('import_routing_rules', { kind, entries });
+    if (duplicates) addLog(`Пропущено повторов · ${duplicates}`, 'warn');
+    if (invalid) addLog(`Ошибок импорта · ${invalid}. ${first_error}`, 'error');
+    if (!added) return false;
+    addLog(`Добавлено правил · ${added}`, 'success');
+  });
 }
 
-function bindPasteEvent(inputEl, addCmd, argName) {
+function bindPasteEvent(inputEl, kind) {
   if (!inputEl) return;
   inputEl.addEventListener('paste', (e) => {
     e.preventDefault();
     const text = (e.clipboardData || window.clipboardData).getData('text');
-    inputEl.value = ''; // clear
-    addMultipleRules(text, addCmd, argName);
+    inputEl.value = '';
+    addMultipleRules(text, kind);
   });
 }
 
-// Добавление правил
-async function addRule(inputEl, addCmd, argName) {
-  if (!inputEl) return;
-  const val = inputEl.value.trim();
+function addRule(inputEl, addCmd, argName) {
+  const val = inputEl?.value.trim();
   if (!val) return;
-  
-  saveHistoryState();
-  try {
+  return changeRules(async () => {
     const added = await invoke(addCmd, { [argName]: val });
-    inputEl.value = '';
-    await loadRoutingRules();
-    addLog(`✅ Добавлено правило: ${added}`, 'success');
-    await autoReconnect();
-  } catch (err) {
-    undoStack.pop();
-    if (err.includes('уже в списке')) {
-      addLog(`⚠ ${err}`, 'warn');
-    } else {
-      addLog(`❌ Ошибка добавления: ${err}`, 'error');
-    }
-  }
+    if (inputEl.value.trim() === val) inputEl.value = '';
+    addLog(`Добавлено правило · ${added}`, 'success');
+  });
 }
 
-async function handleGeoPresetChange(e) {
-  const cb = e.target;
-  const rule = cb.value;
-  saveHistoryState();
-  try {
-    if (cb.checked) {
-      await invoke('add_geo_rule', { rule });
-    } else {
-      await invoke('remove_geo_rule', { rule });
-    }
-    await loadRoutingRules();
-    await autoReconnect();
-  } catch (err) {
-    undoStack.pop();
-    cb.checked = !cb.checked; // откат UI
-    addLog(`❌ Ошибка Geo пресета: ${err}`, 'error');
-  }
+function handleGeoPresetChange(e) {
+  const { value: rule, checked } = e.target;
+  return changeRules(async () => {
+    if (currentRules.geo_rules.includes(rule) === checked) return false;
+    await invoke(checked ? 'add_geo_rule' : 'remove_geo_rule', { rule });
+  });
 }
 
 async function pickProcessFile() {
@@ -751,28 +714,19 @@ async function pickProcessFile() {
 async function clearAllRules(type) {
   const yes = await dialog.ask('Точно очистить все кастомные правила этой категории?', { title: 'Подтверждение очистки', type: 'warning' });
   if (!yes) return;
-  saveHistoryState();
-  try {
-    const rulesToKeep = JSON.parse(JSON.stringify(currentRules));
-    if (type === 'domain') rulesToKeep.domains = [];
-    if (type === 'geo') rulesToKeep.geo_rules = [];
-    if (type === 'process') rulesToKeep.processes = [];
-    
-    await applyState(rulesToKeep);
-    addLog('✅ Список очищен', 'success');
-  } catch(e) {
-    undoStack.pop();
-  }
+  const field = { domain: 'domains', geo: 'geo_rules', process: 'processes' }[type];
+  return changeRules(async () => {
+    if (!currentRules[field].length) return false;
+    const newRules = { ...currentRules, [field]: [] };
+    await invoke('set_all_routing_rules', { newRules });
+    addLog('Список очищен', 'success');
+  });
 }
 
 let massImportType = '';
-let massImportCmd = '';
-let massImportArg = '';
 
-function openMassImport(type, cmd, arg) {
+function openMassImport(type) {
   massImportType = type;
-  massImportCmd = cmd;
-  massImportArg = arg;
   const modal = getEl('mass-import-modal');
   const txt = getEl('mass-import-text');
   if (modal && txt) {
@@ -952,11 +906,11 @@ window.addEventListener('DOMContentLoaded', async () => {
 
     bindEvent(btnAddDomain, 'click', () => addRule(inputDomain, 'add_domain_rule', 'domain'));
     if (inputDomain) bindEvent(inputDomain, 'keypress', (e) => { if (e.key === 'Enter') btnAddDomain.click(); });
-    bindPasteEvent(inputDomain, 'add_domain_rule', 'domain');
+    bindPasteEvent(inputDomain, 'domain');
 
     bindEvent(btnAddGeo, 'click', () => addRule(inputGeo, 'add_geo_rule', 'rule'));
     if (inputGeo) bindEvent(inputGeo, 'keypress', (e) => { if (e.key === 'Enter') btnAddGeo.click(); });
-    bindPasteEvent(inputGeo, 'add_geo_rule', 'rule');
+    bindPasteEvent(inputGeo, 'geo');
 
     if (presetGeoCheckboxes) {
       presetGeoCheckboxes.forEach(cb => bindEvent(cb, 'change', handleGeoPresetChange));
@@ -964,16 +918,16 @@ window.addEventListener('DOMContentLoaded', async () => {
 
     bindEvent(btnAddProcess, 'click', () => addRule(inputProcess, 'add_process_rule', 'process'));
     if (inputProcess) bindEvent(inputProcess, 'keypress', (e) => { if (e.key === 'Enter') btnAddProcess.click(); });
-    bindPasteEvent(inputProcess, 'add_process_rule', 'process');
+    bindPasteEvent(inputProcess, 'process');
     bindEvent(btnPickProcess, 'click', pickProcessFile);
 
     bindEvent(getEl('btn-clear-domains'), 'click', () => clearAllRules('domain'));
     bindEvent(getEl('btn-clear-geo'), 'click', () => clearAllRules('geo'));
     bindEvent(getEl('btn-clear-processes'), 'click', () => clearAllRules('process'));
 
-    bindEvent(getEl('btn-mass-domain'), 'click', () => openMassImport('domain', 'add_domain_rule', 'domain'));
-    bindEvent(getEl('btn-mass-geo'), 'click', () => openMassImport('geo', 'add_geo_rule', 'rule'));
-    bindEvent(getEl('btn-mass-process'), 'click', () => openMassImport('process', 'add_process_rule', 'process'));
+    bindEvent(getEl('btn-mass-domain'), 'click', () => openMassImport('domain'));
+    bindEvent(getEl('btn-mass-geo'), 'click', () => openMassImport('geo'));
+    bindEvent(getEl('btn-mass-process'), 'click', () => openMassImport('process'));
 
     bindEvent(getEl('btn-mass-import-cancel'), 'click', () => { getEl('mass-import-modal').classList.add('hidden'); });
     bindEvent(getEl('btn-process-picker-cancel'), 'click', () => { getEl('process-picker-modal').classList.add('hidden'); });
@@ -982,7 +936,7 @@ window.addEventListener('DOMContentLoaded', async () => {
       const txt = getEl('mass-import-text').value;
       getEl('mass-import-modal').classList.add('hidden');
       if (txt) {
-        await addMultipleRules(txt, massImportCmd, massImportArg);
+        await addMultipleRules(txt, massImportType);
       }
     });
 
