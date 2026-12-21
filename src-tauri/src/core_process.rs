@@ -6,6 +6,20 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use tempfile::TempPath;
 
+#[derive(Debug)]
+pub enum CoreError {
+    Exited(String),
+    CheckFailed(String),
+}
+
+impl CoreError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Exited(msg) | Self::CheckFailed(msg) => msg,
+        }
+    }
+}
+
 pub struct CoreSession {
     pub id: u64,
     pub tun_name: &'static str,
@@ -32,6 +46,7 @@ impl CoreProcess {
         observe: impl Fn(&str) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let job = ProcessJob::new()?;
+        let write_start = std::time::Instant::now();
         let mut file = tempfile::Builder::new()
             .prefix("vlessok-")
             .suffix(".json")
@@ -40,6 +55,7 @@ impl CoreProcess {
         file.write_all(config.as_bytes())
             .map_err(|e| format!("{name}: запись конфига: {e}"))?;
         let path = file.into_temp_path();
+        let write_ms = write_start.elapsed().as_millis();
         let mut command = Command::new(binary);
         command
             .args(args)
@@ -53,16 +69,26 @@ impl CoreProcess {
             // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
             command.creation_flags(0x08000000 | 0x00000200);
         }
+        let spawn_start = std::time::Instant::now();
         let mut child = command
             .spawn()
             .map_err(|e| format!("{name}: создание процесса: {e}"))?;
+        let spawn_ms = spawn_start.elapsed().as_millis();
+        let job_start = std::time::Instant::now();
         if let Err(error) = job.assign_process(&child) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("{name}: {error}"));
         }
+        let job_ms = job_start.elapsed().as_millis();
 
-        log::info!("[session={session_id} {name}] PID {}", child.id());
+        log::info!(
+            "[session={session_id} {name}] PID {} (write={}ms spawn={}ms job={}ms)",
+            child.id(),
+            write_ms,
+            spawn_ms,
+            job_ms
+        );
         let observe = Arc::new(observe);
         let readers = vec![
             read_stream(
@@ -82,15 +108,24 @@ impl CoreProcess {
         })
     }
 
-    pub fn check_running(&mut self) -> Result<(), String> {
+    pub fn check_running_state(&mut self) -> Result<(), CoreError> {
         match self.child.try_wait() {
             Ok(None) => Ok(()),
             Ok(Some(status)) => {
+                let message = format_exit_error(self.name, status);
+                log::warn!("Обнаружен выход процесса: {message}");
                 self.drain_output();
-                Err(format!("{} завершился с кодом {status}", self.name))
+                Err(CoreError::Exited(message))
             }
-            Err(error) => Err(format!("{}: проверка процесса: {error}", self.name)),
+            Err(error) => Err(CoreError::CheckFailed(format!(
+                "{}: проверка процесса: {error}",
+                self.name
+            ))),
         }
+    }
+
+    pub fn check_running(&mut self) -> Result<(), String> {
+        self.check_running_state().map_err(CoreError::into_message)
     }
 
     #[cfg(test)]
@@ -210,8 +245,95 @@ pub struct CoreSignals {
 
 pub type Signals = Arc<Mutex<CoreSignals>>;
 
+fn format_exit_error(name: &str, status: std::process::ExitStatus) -> String {
+    match status.code() {
+        Some(code) if code != 0 => {
+            format!("{name} завершился с кодом {code} ({:#010x})", code as u32)
+        }
+        Some(code) => format!("{name} завершился с кодом {code}"),
+        None => format!("{name} завершился с кодом {status}"),
+    }
+}
+
 #[cfg(windows)]
 fn request_graceful_stop(pid: u32) {
+    if send_ctrl_break_native(pid) {
+        return;
+    }
+    send_ctrl_break_powershell(pid);
+}
+
+#[cfg(windows)]
+fn send_ctrl_break_native(pid: u32) -> bool {
+    use std::sync::Mutex;
+    use windows::Win32::Foundation::{GetLastError, BOOL, TRUE};
+    use windows::Win32::System::Console::{
+        AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
+        CTRL_BREAK_EVENT,
+    };
+
+    unsafe extern "system" fn ignore_ctrl_break(ctrl_type: u32) -> BOOL {
+        if ctrl_type == CTRL_BREAK_EVENT {
+            TRUE
+        } else {
+            BOOL(0)
+        }
+    }
+
+    struct ConsoleGuard {
+        handler_installed: bool,
+    }
+    impl Drop for ConsoleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                // Сначала отключаемся от чужой консоли, затем снимаем обработчик.
+                if let Err(err) = FreeConsole() {
+                    log::warn!("FreeConsole не удался: {}", err.code().0);
+                }
+                if self.handler_installed {
+                    let _ = SetConsoleCtrlHandler(Some(ignore_ctrl_break), false);
+                }
+            }
+        }
+    }
+
+    static CONSOLE_LOCK: Mutex<()> = Mutex::new(());
+
+    let _guard = CONSOLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        if AttachConsole(pid).is_err() {
+            // Либо у текущего процесса уже есть консоль (например, cargo test/dev),
+            // либо у дочернего нет консоли — не отключаем собственную консоль.
+            let code = GetLastError().0;
+            // ERROR_ACCESS_DENIED (5) ожидаем в console/dev-режиме; логируем прочие коды.
+            if code != 5 {
+                log::debug!("AttachConsole({pid}) не удался: код {code}");
+            }
+            return false;
+        }
+        // AttachConsole/FreeConsole сбрасывают таблицу обработчиков, поэтому
+        // регистрируем обработчик заново после каждого успешного подключения.
+        let mut guard = ConsoleGuard {
+            handler_installed: false,
+        };
+        if let Err(err) = SetConsoleCtrlHandler(Some(ignore_ctrl_break), true) {
+            log::warn!("SetConsoleCtrlHandler не удался: {}", err.code().0);
+            return false;
+        }
+        guard.handler_installed = true;
+        // Всегда адресуем событие конкретной группе (pid), никогда не 0.
+        match GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) {
+            Ok(()) => true,
+            Err(err) => {
+                log::debug!("GenerateConsoleCtrlEvent({pid}) не удался: {}", err.code().0);
+                false
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn send_ctrl_break_powershell(pid: u32) {
     use std::os::windows::process::CommandExt;
 
     let Some(system_root) = std::env::var_os("SystemRoot") else {

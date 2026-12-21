@@ -513,8 +513,15 @@ fn build_xray_config(
     let mut route_rules = vec![
         json!({ "type": "field", "inboundTag": ["dns-remote", "dns-remote-fallback"], "outboundTag": "proxy" }),
         json!({ "type": "field", "inboundTag": ["dns-local", "dns-local-fallback"], "outboundTag": "direct" }),
-        json!({ "type": "field", "process": ["self/"], "outboundTag": "direct" }),
         json!({ "type": "field", "inboundTag": ["tun-in"], "port": "53", "outboundTag": "dns-out" }),
+        // Отправляем multicast/broadcast напрямую до process-правил (включая self/),
+        // чтобы не гнать SSDP/mDNS/LLMNR в туннель и не вызывать лишний поиск процесса.
+        json!({
+            "type": "field",
+            "ip": ["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"],
+            "outboundTag": "direct"
+        }),
+        json!({ "type": "field", "process": ["self/"], "outboundTag": "direct" }),
     ];
 
     if is_ip {
@@ -1037,8 +1044,12 @@ fn build_singbox_config(
         }));
     }
 
-    // Приватные адреса идут через direct
+    // Приватные, multicast и broadcast адреса идут через direct (до правил по процессам)
     route_rules.push(json!({ "ip_is_private": true, "outbound": "direct" }));
+    route_rules.push(json!({
+        "ip_cidr": ["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"],
+        "outbound": "direct"
+    }));
 
     // Процессы по правилам пользователя
     let mut proxy_processes = vec![];
@@ -1620,6 +1631,71 @@ mod tests {
             ?security=reality&sni=www.microsoft.com#NoPbk";
         let result = parse_proxy_url(url, None, app_dir);
         assert!(result.is_err(), "Отсутствие pbk при security=reality должно возвращать ошибку");
+    }
+
+    #[test]
+    fn test_multicast_bypass_before_process_rules() {
+        let app_dir = Path::new("");
+        let rules = RoutingRules {
+            routing_mode: RoutingMode::Rule,
+            domains: vec![],
+            geo_rules: vec![],
+            processes: vec!["explorer.exe".to_string()],
+        };
+        let expected = ["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"];
+
+        // Xray
+        let xr = build_xray_config(
+            serde_json::json!({"tag": "proxy", "protocol": "blackhole"}),
+            "example.com",
+            Some(&rules),
+            app_dir,
+        )
+        .unwrap();
+        let xv: serde_json::Value = serde_json::from_str(&xr).unwrap();
+        let xrules = xv["routing"]["rules"].as_array().unwrap();
+        let mcast_idx = xrules
+            .iter()
+            .position(|r| {
+                r["outboundTag"] == "direct"
+                    && r["ip"].as_array().is_some_and(|ips| {
+                        expected.iter().all(|c| ips.iter().any(|v| v == *c))
+                    })
+            })
+            .expect("xray direct multicast rule missing");
+        let proc_idx = xrules
+            .iter()
+            .position(|r| r.get("process").is_some() && r["outboundTag"] == "proxy")
+            .expect("xray proxy process rule missing");
+        assert!(mcast_idx < proc_idx, "xray multicast rule must precede process rules");
+
+        // sing-box
+        let sb = parse_proxy_url(
+            "vless://550e8400-e29b-41d4-a716-446655440000@vpn.example.com:443?type=tcp&security=tls&sni=vpn.example.com#TlsTcp",
+            Some(&rules),
+            app_dir,
+        )
+        .unwrap();
+        let ProxyConfig::SingBox(sb_cfg) = sb else {
+            panic!("expected sing-box config");
+        };
+        let sv: serde_json::Value = serde_json::from_str(&sb_cfg).unwrap();
+        let srules = sv["route"]["rules"].as_array().unwrap();
+        let sb_mcast_idx = srules
+            .iter()
+            .position(|r| {
+                r["outbound"] == "direct"
+                    && r["ip_cidr"].as_array().is_some_and(|ips| {
+                        expected.iter().all(|c| ips.iter().any(|v| v == *c))
+                    })
+            })
+            .expect("sing-box direct multicast rule missing");
+        let sb_proc_idx = srules
+            .iter()
+            .position(|r| r.get("process_name").is_some() && r["outbound"] == "proxy")
+            .expect("sing-box proxy process rule missing");
+        assert!(sb_mcast_idx < sb_proc_idx, "sing-box multicast rule must precede process rules");
+        assert!(validate_with_singbox(&sb_cfg));
     }
 
     #[test]

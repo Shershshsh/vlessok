@@ -11,6 +11,13 @@ enum DnsSetting {
     ParallelQueries,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DnsAction {
+    Inspect,
+    Apply,
+    Restore,
+}
+
 impl DnsSetting {
     fn registry_value(self) -> (&'static str, &'static str) {
         match self {
@@ -25,41 +32,146 @@ impl DnsSetting {
         }
     }
 
-    fn run(self, action: &str) -> Result<String, String> {
-        let (key, name) = self.registry_value();
-        powershell(
-            name,
-            r#"
-            $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
-            $action = $env:VLESSOK_DNS_ACTION
-            $key = $hive.OpenSubKey($env:VLESSOK_DNS_KEY, $action -ne 'inspect')
-            $name = $env:VLESSOK_DNS_NAME
-            if ($null -eq $key) {
-                if ($action -eq 'apply') { throw 'Registry key disappeared' }
-                return
-            }
-            try {
-                $exists = $key.GetValueNames() -contains $name
-                if ($action -eq 'inspect') {
-                    if (!$exists) { 'absent' }
-                } elseif ($action -eq 'apply') {
-                    if ($exists) { 'configured'; return }
-                    $key.SetValue($name, 1, 'DWord')
-                    if ($key.GetValueKind($name) -ne 'DWord' -or $key.GetValue($name) -ne 1) {
-                        throw 'New value could not be verified'
-                    }
-                } elseif ($exists -and $key.GetValueKind($name) -eq 'DWord' -and $key.GetValue($name) -eq 1) {
-                    $key.DeleteValue($name)
-                    if ($key.GetValueNames() -contains $name) { throw 'Restoration could not be verified' }
+    #[cfg(windows)]
+    fn run(self, action: DnsAction) -> Result<String, String> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+            HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_DWORD,
+            REG_VALUE_TYPE,
+        };
+
+        struct KeyGuard(HKEY);
+        impl Drop for KeyGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = RegCloseKey(self.0);
                 }
-            } finally { $key.Dispose(); $hive.Dispose() }
-            "#,
-            &[
-                ("VLESSOK_DNS_KEY", key),
-                ("VLESSOK_DNS_NAME", name),
-                ("VLESSOK_DNS_ACTION", action),
-            ],
-        )
+            }
+        }
+
+        fn to_wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        fn query_dword_is_one(hkey: HKEY, name: &[u16]) -> Result<Option<bool>, String> {
+            let mut val_type = REG_VALUE_TYPE::default();
+            let mut buf = [0u8; 4];
+            let mut len = buf.len() as u32;
+            let err = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    PCWSTR(name.as_ptr()),
+                    None,
+                    Some(&mut val_type),
+                    Some(buf.as_mut_ptr()),
+                    Some(&mut len),
+                )
+            };
+            if err == ERROR_FILE_NOT_FOUND {
+                Ok(None)
+            } else if err == ERROR_MORE_DATA {
+                Ok(Some(false))
+            } else if err == ERROR_SUCCESS {
+                Ok(Some(
+                    val_type == REG_DWORD && len == 4 && u32::from_le_bytes(buf) == 1,
+                ))
+            } else {
+                Err(format!("Ошибка чтения реестра ({}): {}", err.0, err.to_hresult().message()))
+            }
+        }
+
+        let (key, name) = self.registry_value();
+        let key_w = to_wide(key);
+        let name_w = to_wide(name);
+        let access = if action == DnsAction::Inspect {
+            KEY_QUERY_VALUE | KEY_WOW64_64KEY
+        } else {
+            KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY
+        };
+        let mut hkey = HKEY::default();
+        let open_err = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(key_w.as_ptr()),
+                0,
+                access,
+                &mut hkey,
+            )
+        };
+        if open_err == ERROR_FILE_NOT_FOUND {
+            if action == DnsAction::Apply {
+                return Err(format!("{name}: Registry key disappeared"));
+            }
+            if action == DnsAction::Inspect {
+                log::warn!("Ключ реестра отсутствует, параметр DNS пропущен: {name}");
+            }
+            return Ok(String::new());
+        }
+        if open_err != ERROR_SUCCESS {
+            return Err(format!(
+                "{name}: открытие ключа реестра ({}): {}",
+                open_err.0,
+                open_err.to_hresult().message()
+            ));
+        }
+        let _guard = KeyGuard(hkey);
+
+        let state = query_dword_is_one(hkey, &name_w).map_err(|e| format!("{name}: {e}"))?;
+        match action {
+            DnsAction::Inspect => Ok(if state.is_none() {
+                "absent".into()
+            } else {
+                String::new()
+            }),
+            DnsAction::Apply => {
+                if state.is_some() {
+                    return Ok("configured".into());
+                }
+                let data = 1u32.to_le_bytes();
+                let set_err = unsafe {
+                    RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), 0, REG_DWORD, Some(&data))
+                };
+                if set_err != ERROR_SUCCESS {
+                    return Err(format!(
+                        "{name}: запись в реестр ({}): {}",
+                        set_err.0,
+                        set_err.to_hresult().message()
+                    ));
+                }
+                if query_dword_is_one(hkey, &name_w).map_err(|e| format!("{name}: {e}"))?
+                    != Some(true)
+                {
+                    return Err(format!("{name}: New value could not be verified"));
+                }
+                Ok(String::new())
+            }
+            DnsAction::Restore => {
+                if state == Some(true) {
+                    let del_err = unsafe { RegDeleteValueW(hkey, PCWSTR(name_w.as_ptr())) };
+                    if del_err != ERROR_SUCCESS && del_err != ERROR_FILE_NOT_FOUND {
+                        return Err(format!(
+                            "{name}: удаление из реестра ({}): {}",
+                            del_err.0,
+                            del_err.to_hresult().message()
+                        ));
+                    }
+                    if query_dword_is_one(hkey, &name_w)
+                        .map_err(|e| format!("{name}: {e}"))?
+                        .is_some()
+                    {
+                        return Err(format!("{name}: Restoration could not be verified"));
+                    }
+                }
+                Ok(String::new())
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn run(self, _action: DnsAction) -> Result<String, String> {
+        Ok(String::new())
     }
 }
 
@@ -88,14 +200,14 @@ impl Network {
 
     pub fn apply_dns_leak_fix(&self) -> Result<(), String> {
         for setting in [DnsSetting::SmartNameResolution, DnsSetting::ParallelQueries] {
-            if setting.run("inspect")? != "absent" {
+            if setting.run(DnsAction::Inspect)? != "absent" {
                 continue;
             }
             // Write intent before touching Windows so a crash can be recovered on the next launch.
             let mut pending = self.pending()?;
             pending.push(setting);
             self.save_pending(&pending)?;
-            if setting.run("apply")? == "configured" {
+            if setting.run(DnsAction::Apply)? == "configured" {
                 pending.pop();
                 self.save_pending(&pending)?;
             }
@@ -108,7 +220,7 @@ impl Network {
         let mut errors = Vec::new();
         let mut retry = Vec::new();
         for setting in pending.into_iter().rev() {
-            if let Err(error) = setting.run("restore") {
+            if let Err(error) = setting.run(DnsAction::Restore) {
                 errors.push(error);
                 retry.push(setting);
             }
@@ -163,9 +275,12 @@ pub fn tun_adapter(name: &str) -> Result<Option<TunAdapter>, String> {
     let adapter = powershell(
         "Проверка TUN",
         r#"
-        $adapter = Get-NetAdapter -IncludeHidden | Where-Object Name -eq $env:VLESSOK_TUN_NAME
-        if ($adapter) {
-            $adapter | Select-Object @{n='InterfaceGuid';e={[string]$_.InterfaceGuid}}, PnPDeviceID |
+        $adapters = @(Get-NetAdapter -IncludeHidden | Where-Object Name -eq $env:VLESSOK_TUN_NAME)
+        if ($adapters.Count -gt 1) {
+            throw "Найдено несколько адаптеров с именем $($env:VLESSOK_TUN_NAME): $($adapters.Count)"
+        }
+        if ($adapters.Count -eq 1) {
+            $adapters[0] | Select-Object @{n='InterfaceGuid';e={[string]$_.InterfaceGuid}}, PnPDeviceID |
                 ConvertTo-Json -Compress
         }
         "#,
@@ -179,46 +294,137 @@ pub fn tun_adapter(name: &str) -> Result<Option<TunAdapter>, String> {
         .map_err(|e| format!("Идентификатор TUN: {e}"))
 }
 
-fn remove_pnp_device(device: &str) -> Result<(), String> {
-    powershell(
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct NetworkSnapshot {
+    pub tun: Option<TunAdapter>,
+    pub route: Option<InterfaceMtu>,
+}
+
+pub fn inspect_network(name: &str) -> Result<NetworkSnapshot, String> {
+    let raw = powershell(
+        "Проверка сети и TUN",
+        r#"
+        $tunName = $env:VLESSOK_TUN_NAME
+        $tun = $null
+        $adapters = @(Get-NetAdapter -IncludeHidden | Where-Object Name -eq $tunName)
+        if ($adapters.Count -gt 1) {
+            throw "Найдено несколько адаптеров с именем ${tunName}: $($adapters.Count)"
+        }
+        if ($adapters.Count -eq 1) {
+            $tun = $adapters[0] | Select-Object @{n='InterfaceGuid';e={[string]$_.InterfaceGuid}}, PnPDeviceID
+        }
+        $route = $null
+        try {
+            $routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                Where-Object { $_.InterfaceAlias -ne $tunName -and $_.InterfaceAlias -notlike 'vlessok-tun*' } |
+                Sort-Object { $_.RouteMetric + $_.InterfaceMetric }
+            foreach ($r in $routes) {
+                $ipif = Get-NetIPInterface -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                    Select-Object -First 1
+                if ($ipif -and $ipif.ConnectionState -eq 'Connected' -and $ipif.NlMtu -gt 0) {
+                    $route = @{ Alias = [string]$r.InterfaceAlias; Mtu = [uint32]$ipif.NlMtu }
+                    break
+                }
+            }
+        } catch {
+            $route = $null
+        }
+        @{ Tun = $tun; Route = $route } | ConvertTo-Json -Compress -Depth 4
+        "#,
+        &[("VLESSOK_TUN_NAME", name)],
+    )?;
+    serde_json::from_str(&raw).map_err(|e| format!("Проверка сети и TUN: {e}"))
+}
+
+pub fn resolve_tun_mtu(route: Option<&InterfaceMtu>) -> u32 {
+    match route {
+        Some(info) => {
+            let tun_mtu = compute_tun_mtu(Some(info.mtu));
+            log::info!(
+                "Автовыбор MTU: интерфейс '{}' (MTU {}) → TUN MTU {}",
+                info.alias,
+                info.mtu,
+                tun_mtu
+            );
+            tun_mtu
+        }
+        None => {
+            log::info!("Автовыбор MTU: активный маршрут по умолчанию не найден, используется {DEFAULT_TUN_MTU}");
+            DEFAULT_TUN_MTU
+        }
+    }
+}
+
+pub fn release_tun(name: &str, owned: Option<&TunAdapter>) -> Result<(), String> {
+    let owned_device = owned
+        .and_then(|adapter| adapter.pnp_device_id.as_deref())
+        .unwrap_or("");
+    let owned_guid = owned.map(|adapter| adapter.interface_guid.as_str()).unwrap_or("");
+    let raw = powershell(
         "Освобождение TUN",
         r#"
-        $id = $env:VLESSOK_TUN_DEVICE
-        $dev = Get-PnpDevice -InstanceId $id -ErrorAction SilentlyContinue
-        if ($dev) {
+        $name = $env:VLESSOK_TUN_NAME
+        $ownedDevice = $env:VLESSOK_TUN_DEVICE
+        $ownedGuid = $env:VLESSOK_TUN_GUID
+        function Test-IsOwnedWintun([string]$id) {
+            return $id -and ($id -like 'SWD\WINTUN\*')
+        }
+        function Remove-VerifiedDevice([string]$id, [bool]$requireUnknown) {
+            if (!(Test-IsOwnedWintun $id)) { return $false }
+            $dev = Get-PnpDevice -InstanceId $id -Class Net -ErrorAction SilentlyContinue
+            if (!$dev) { return $false }
+            if ($requireUnknown -and $dev.Status -ne 'Unknown') { return $false }
             & "$env:SystemRoot\System32\pnputil.exe" /remove-device $id | Out-Null
             $code = $LASTEXITCODE
             if ($code -ne 0 -and (Get-PnpDevice -InstanceId $id -ErrorAction SilentlyContinue)) {
                 throw "PnPUtil exit $code"
             }
+            return $true
         }
-        exit 0
+        $adapters = @(Get-NetAdapter -IncludeHidden | Where-Object Name -eq $name)
+        if ($adapters.Count -gt 1) {
+            'ambiguous'
+            return
+        }
+        if ($adapters.Count -eq 1) {
+            $adapter = $adapters[0]
+            if ($ownedGuid -and (Test-IsOwnedWintun $ownedDevice) -and
+                ([string]$adapter.InterfaceGuid -eq $ownedGuid) -and
+                ([string]$adapter.PnPDeviceID -eq $ownedDevice)) {
+                Remove-VerifiedDevice $ownedDevice $false | Out-Null
+                for ($i = 0; $i -lt 10; $i++) {
+                    $adapters = @(Get-NetAdapter -IncludeHidden | Where-Object Name -eq $name)
+                    if ($adapters.Count -eq 0) { break }
+                    Start-Sleep -Milliseconds 150
+                }
+            }
+            if ($adapters.Count -eq 0) { 'gone' }
+            elseif ($adapters.Count -gt 1) { 'ambiguous' }
+            else { 'present' }
+            return
+        }
+        # Адаптер уже исчез из Get-NetAdapter; убираем только точно совпадающее Unknown PnP-устройство Wintun.
+        if ($ownedGuid -and (Test-IsOwnedWintun $ownedDevice)) {
+            Remove-VerifiedDevice $ownedDevice $true | Out-Null
+        }
+        'gone'
         "#,
-        &[("VLESSOK_TUN_DEVICE", device)],
-    )
-    .map(|_| ())
-}
-
-pub fn release_tun(name: &str, owned: Option<&TunAdapter>) -> Result<(), String> {
-    if let Some(device) = owned.and_then(|adapter| adapter.pnp_device_id.as_deref()) {
-        remove_pnp_device(device)?;
+        &[
+            ("VLESSOK_TUN_NAME", name),
+            ("VLESSOK_TUN_DEVICE", owned_device),
+            ("VLESSOK_TUN_GUID", owned_guid),
+        ],
+    )?;
+    match raw.as_str() {
+        "gone" => Ok(()),
+        "ambiguous" => Err(format!(
+            "Проверка очистки TUN: найдено несколько адаптеров с именем {name}"
+        )),
+        _ => Err(format!(
+            "Проверка очистки TUN: адаптер {name} ещё присутствует"
+        )),
     }
-    let Some(current) = tun_adapter(name)? else {
-        return Ok(());
-    };
-    let device = owned
-        .filter(|owned| owned.interface_guid == current.interface_guid)
-        .and_then(|owned| owned.pnp_device_id.as_ref())
-        .filter(|device| current.pnp_device_id.as_ref() == Some(device));
-    if let Some(device) = device {
-        remove_pnp_device(device)?;
-        if tun_adapter(name)?.is_none() {
-            return Ok(());
-        }
-    }
-    Err(format!(
-        "Проверка очистки TUN: адаптер {name} ещё присутствует"
-    ))
 }
 
 pub fn cleanup_stale_tuns() -> Result<usize, String> {
@@ -302,57 +508,11 @@ pub fn physical_route(exclude_tun: &str) -> Result<Option<PhysicalRoute>, String
         .map_err(|e| format!("Физический интерфейс: {e}"))
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct InterfaceMtu {
+pub struct InterfaceMtu {
     alias: String,
     mtu: u32,
-}
-
-pub fn detect_tun_mtu(exclude_tun: &str) -> u32 {
-    let result = powershell(
-        "Определение MTU",
-        r#"
-        $exclude = $env:VLESSOK_EXCLUDE_TUN
-        $routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-            Where-Object { $_.InterfaceAlias -ne $exclude -and $_.InterfaceAlias -notlike 'vlessok-tun*' } |
-            Sort-Object { $_.RouteMetric + $_.InterfaceMetric }
-        foreach ($r in $routes) {
-            $ipif = Get-NetIPInterface -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
-            if ($ipif -and $ipif.ConnectionState -eq 'Connected' -and $ipif.NlMtu -gt 0) {
-                @{ Alias = [string]$r.InterfaceAlias; Mtu = [uint32]$ipif.NlMtu } | ConvertTo-Json -Compress
-                break
-            }
-        }
-        "#,
-        &[("VLESSOK_EXCLUDE_TUN", exclude_tun)],
-    );
-    match result {
-        Ok(raw) if !raw.is_empty() => match serde_json::from_str::<InterfaceMtu>(&raw) {
-            Ok(info) => {
-                let tun_mtu = compute_tun_mtu(Some(info.mtu));
-                log::info!(
-                    "Автовыбор MTU: интерфейс '{}' (MTU {}) → TUN MTU {}",
-                    info.alias,
-                    info.mtu,
-                    tun_mtu
-                );
-                tun_mtu
-            }
-            Err(error) => {
-                log::warn!("Автовыбор MTU: не удалось разобрать ответ ({error}), используется {DEFAULT_TUN_MTU}");
-                DEFAULT_TUN_MTU
-            }
-        },
-        Ok(_) => {
-            log::info!("Автовыбор MTU: активный маршрут по умолчанию не найден, используется {DEFAULT_TUN_MTU}");
-            DEFAULT_TUN_MTU
-        }
-        Err(error) => {
-            log::warn!("Автовыбор MTU: {error}, используется {DEFAULT_TUN_MTU}");
-            DEFAULT_TUN_MTU
-        }
-    }
 }
 
 pub fn flush_dns() -> Result<(), String> {
@@ -470,6 +630,27 @@ mod tests {
         let script = "[Console]::Error.Write('e' * 131072); [Console]::Write('x' * 131072)";
         let output = powershell("test-step", script, &[]).unwrap();
         assert_eq!(output, "x".repeat(131072));
+    }
+
+    #[test]
+    fn parses_network_snapshot_with_and_without_tun() {
+        let empty: NetworkSnapshot = serde_json::from_str(r#"{"Tun":null,"Route":null}"#).unwrap();
+        assert!(empty.tun.is_none());
+        assert_eq!(resolve_tun_mtu(empty.route.as_ref()), DEFAULT_TUN_MTU);
+
+        let full: NetworkSnapshot = serde_json::from_str(
+            r#"{"Tun":{"InterfaceGuid":"g1","PnPDeviceID":"d1"},"Route":{"Alias":"Ethernet","Mtu":1492}}"#,
+        )
+        .unwrap();
+        assert_eq!(full.tun.as_ref().unwrap().interface_guid, "g1");
+        assert_eq!(resolve_tun_mtu(full.route.as_ref()), 1392);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dns_registry_inspect_does_not_spawn_or_fail() {
+        let _ = DnsSetting::SmartNameResolution.run(DnsAction::Inspect).unwrap();
+        let _ = DnsSetting::ParallelQueries.run(DnsAction::Inspect).unwrap();
     }
 
     #[cfg(windows)]

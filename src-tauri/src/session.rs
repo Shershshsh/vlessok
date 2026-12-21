@@ -2,7 +2,7 @@ mod dns_probe;
 
 use self::dns_probe::DnsProbe;
 use crate::config::{self, ProxyConfig};
-use crate::core_process::{CoreProcess, CoreSession, Signals};
+use crate::core_process::{CoreError, CoreProcess, CoreSession, Signals};
 use crate::network::{self, Network, TunAdapter};
 use crate::routing::{RoutingMode, RoutingRules};
 use crate::{singbox, xray};
@@ -408,7 +408,16 @@ impl Worker {
         }
         let parsed = config::build_proxy_config(profile, Some(&attempt.rules), &self.dir)?;
         cancelled(&self.epoch, attempt.epoch)?;
-        if network::tun_adapter(TUN_NAME)?.is_some() {
+        let (tun, route) = match network::inspect_network(TUN_NAME) {
+            Ok(snapshot) => (snapshot.tun, snapshot.route),
+            Err(error) => {
+                log::warn!("Проверка сети и MTU не удалась ({error}), повторяем обязательную проверку TUN");
+                cancelled(&self.epoch, attempt.epoch)?;
+                (network::tun_adapter(TUN_NAME)?, None)
+            }
+        };
+        cancelled(&self.epoch, attempt.epoch)?;
+        if tun.is_some() {
             let _ = network::cleanup_stale_tuns();
             if network::tun_adapter(TUN_NAME)?.is_some() {
                 return Err("Имя TUN уже занято".into());
@@ -424,7 +433,7 @@ impl Worker {
         let session = CoreSession {
             id,
             tun_name: TUN_NAME,
-            tun_mtu: network::detect_tun_mtu(TUN_NAME),
+            tun_mtu: network::resolve_tun_mtu(route.as_ref()),
             dns_port: dns_address.port(),
             signals: attempt.signals.clone(),
         };
@@ -483,6 +492,10 @@ impl Worker {
     }
 
     fn stop(&mut self, reset: bool) -> Result<(), String> {
+        self.stop_inner(reset, true)
+    }
+
+    fn stop_inner(&mut self, reset: bool, publish_idle: bool) -> Result<(), String> {
         self.pending_rules = None;
         let id = self.shared.lock().unwrap().status.session_id;
         self.publish(id, Phase::Stopping, "cleanup", String::new());
@@ -504,9 +517,11 @@ impl Worker {
                 };
             }
         }
-        match &result {
-            Ok(()) => self.publish(id, Phase::Disconnected, "idle", String::new()),
-            Err(error) => self.publish(id, Phase::Failed, "cleanup", error.clone()),
+        if publish_idle {
+            match &result {
+                Ok(()) => self.publish(id, Phase::Disconnected, "idle", String::new()),
+                Err(error) => self.publish(id, Phase::Failed, "cleanup", error.clone()),
+            }
         }
         result
     }
@@ -519,12 +534,22 @@ impl Worker {
             return;
         }
         let id = active.id;
-        if let Err(error) = active.check_cores() {
-            let cleanup = self.stop(false);
+        if let Err(err) = active.check_cores_state() {
+            let (stage, error) = match err {
+                CoreError::Exited(msg) => {
+                    log::error!("[session={id}] Обнаружено завершение ядра: {msg}");
+                    ("core_exit", msg)
+                }
+                CoreError::CheckFailed(msg) => {
+                    log::error!("[session={id}] Ошибка проверки процесса ядра: {msg}");
+                    ("core_check", msg)
+                }
+            };
+            let cleanup = self.stop_inner(false, false);
             let detail = cleanup
                 .err()
                 .map_or_else(|| error.clone(), |cleanup| format!("{error}\n{cleanup}"));
-            self.publish(id, Phase::Failed, "core_exit", detail);
+            self.publish(id, Phase::Failed, stage, detail);
             return;
         }
         let signals = active.signals.lock().unwrap().clone();
@@ -687,13 +712,26 @@ impl Attempt {
         self.check_cores()
     }
 
-    fn check_cores(&mut self) -> Result<(), String> {
+    fn check_cores_state(&mut self) -> Result<(), CoreError> {
         if let Some(core) = &mut self.core {
-            if let Err(error) = core.check_running() {
-                return Err(self.signals.lock().unwrap().fatal.clone().unwrap_or(error));
+            if let Err(err) = core.check_running_state() {
+                let fatal = self.signals.lock().unwrap().fatal.clone();
+                return Err(match (err, fatal) {
+                    (CoreError::Exited(msg), Some(fatal)) => {
+                        CoreError::Exited(format!("{msg} ({fatal})"))
+                    }
+                    (CoreError::CheckFailed(msg), Some(fatal)) => {
+                        CoreError::CheckFailed(format!("{msg} ({fatal})"))
+                    }
+                    (other, None) => other,
+                });
             }
         }
         Ok(())
+    }
+
+    fn check_cores(&mut self) -> Result<(), String> {
+        self.check_cores_state().map_err(CoreError::into_message)
     }
 
     fn cleanup(&mut self, network: Result<&Network, String>) -> Result<(), String> {
