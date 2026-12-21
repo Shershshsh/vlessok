@@ -505,14 +505,18 @@ fn build_xray_config(
 ) -> Result<String, String> {
     let (clean_server, server_cidr, is_ip) = server_cidr_info(server);
 
-    let mut local_domains = vec![json!("domain:local")];
+    let mut local_domains = Vec::new();
     if !is_ip {
         local_domains.push(json!(format!("full:{clean_server}")));
     }
 
     let mut route_rules = vec![
         json!({ "type": "field", "inboundTag": ["dns-remote", "dns-remote-fallback"], "outboundTag": "proxy" }),
-        json!({ "type": "field", "inboundTag": ["dns-local", "dns-local-fallback"], "outboundTag": "direct" }),
+    ];
+    if !local_domains.is_empty() {
+        route_rules.push(json!({ "type": "field", "inboundTag": ["dns-local", "dns-local-fallback"], "outboundTag": "direct" }));
+    }
+    route_rules.extend([
         json!({ "type": "field", "inboundTag": ["tun-in"], "port": "53", "outboundTag": "dns-out" }),
         // Отправляем multicast/broadcast напрямую до process-правил (включая self/),
         // чтобы не гнать SSDP/mDNS/LLMNR в туннель и не вызывать лишний поиск процесса.
@@ -522,7 +526,7 @@ fn build_xray_config(
             "outboundTag": "direct"
         }),
         json!({ "type": "field", "process": ["self/"], "outboundTag": "direct" }),
-    ];
+    ]);
 
     if is_ip {
         route_rules.push(json!({
@@ -553,6 +557,45 @@ fn build_xray_config(
         ],
         "outboundTag": "direct"
     }));
+
+    // Закрываем обход системного DNS через известные DoT/DoQ/DoH-резолверы (только для tun-in).
+    route_rules.extend([
+        json!({
+            "type": "field",
+            "inboundTag": ["tun-in"],
+            "network": "tcp,udp",
+            "port": "853",
+            "outboundTag": "proxy"
+        }),
+        json!({
+            "type": "field",
+            "inboundTag": ["tun-in"],
+            "network": "tcp,udp",
+            "port": "443",
+            "domain": [
+                "domain:cloudflare-dns.com",
+                "full:dns.google",
+                "full:dns.quad9.net",
+                "full:one.one.one.one"
+            ],
+            "outboundTag": "proxy"
+        }),
+        json!({
+            "type": "field",
+            "inboundTag": ["tun-in"],
+            "network": "tcp,udp",
+            "port": "443",
+            "ip": [
+                "1.1.1.1/32",
+                "1.0.0.1/32",
+                "8.8.8.8/32",
+                "8.8.4.4/32",
+                "9.9.9.9/32",
+                "149.112.112.112/32"
+            ],
+            "outboundTag": "proxy"
+        }),
+    ]);
 
     let rule_mode_rules = routing_rules.filter(|r| r.routing_mode == RoutingMode::Rule);
     if let Some(rules) = rule_mode_rules {
@@ -585,6 +628,19 @@ fn build_xray_config(
                 "outboundTag": "proxy"
             }));
         }
+        // Явные пользовательские домены всегда приоритетнее встроенных direct-исключений.
+        if !rules.domains.is_empty() {
+            let domains: Vec<String> = rules
+                .domains
+                .iter()
+                .map(|domain| format!("domain:{domain}"))
+                .collect();
+            route_rules.push(json!({
+                "type": "field",
+                "domain": domains,
+                "outboundTag": "proxy"
+            }));
+        }
     }
 
     route_rules.push(json!({
@@ -603,28 +659,9 @@ fn build_xray_config(
             .into_iter()
             .map(|domain| format!("domain:{domain}"))
             .collect();
-    if !outside_domains.is_empty() {
-        route_rules.push(json!({
-            "type": "field",
-            "domain": outside_domains,
-            "outboundTag": "direct"
-        }));
-    }
 
     let final_outbound = if let Some(rules) = rule_mode_rules {
-        if !rules.domains.is_empty() {
-            let domains: Vec<String> = rules
-                .domains
-                .iter()
-                .map(|domain| format!("domain:{domain}"))
-                .collect();
-            route_rules.push(json!({
-                "type": "field",
-                "domain": domains,
-                "outboundTag": "proxy"
-            }));
-        }
-
+        let mut inside_domains = BTreeSet::new();
         let mut geo_domains = BTreeSet::new();
         let mut geo_ips = BTreeSet::new();
         for rule in &rules.geo_rules {
@@ -632,7 +669,7 @@ fn build_xray_config(
                 "russia_pack" => {
                     for domain in crate::russia_pack::load_domains(&app_data_dir.join("inside.json"))
                     {
-                        geo_domains.insert(format!("domain:{domain}"));
+                        inside_domains.insert(format!("domain:{domain}"));
                     }
                 }
                 "telegram_combo" => {
@@ -651,6 +688,21 @@ fn build_xray_config(
                 }
             }
         }
+        // Активный inside.json ставим выше outside.json, чтобы разрешить пересечения (например, showip.net).
+        if !inside_domains.is_empty() {
+            route_rules.push(json!({
+                "type": "field",
+                "domain": inside_domains.into_iter().collect::<Vec<_>>(),
+                "outboundTag": "proxy"
+            }));
+        }
+        if !outside_domains.is_empty() {
+            route_rules.push(json!({
+                "type": "field",
+                "domain": outside_domains,
+                "outboundTag": "direct"
+            }));
+        }
         if !geo_domains.is_empty() {
             route_rules.push(json!({
                 "type": "field",
@@ -667,6 +719,13 @@ fn build_xray_config(
         }
         "direct"
     } else {
+        if !outside_domains.is_empty() {
+            route_rules.push(json!({
+                "type": "field",
+                "domain": outside_domains,
+                "outboundTag": "direct"
+            }));
+        }
         "proxy"
     };
 
@@ -674,6 +733,30 @@ fn build_xray_config(
         "type": "field",
         "network": "tcp,udp",
         "outboundTag": final_outbound
+    }));
+
+    let mut dns_servers = Vec::new();
+    if !local_domains.is_empty() {
+        dns_servers.push(json!({
+            "tag": "dns-local",
+            "address": "1.1.1.1",
+            "domains": local_domains.clone(),
+            "skipFallback": true
+        }));
+        dns_servers.push(json!({
+            "tag": "dns-local-fallback",
+            "address": "8.8.8.8",
+            "domains": local_domains,
+            "skipFallback": true
+        }));
+    }
+    dns_servers.push(json!({
+        "tag": "dns-remote",
+        "address": "https://1.1.1.1/dns-query"
+    }));
+    dns_servers.push(json!({
+        "tag": "dns-remote-fallback",
+        "address": "https://8.8.8.8/dns-query"
     }));
 
     let xray_json = json!({
@@ -691,7 +774,8 @@ fn build_xray_config(
                     "gateway": ["172.28.240.1/30"],
                     "dns": ["172.28.240.2"],
                     "autoSystemRoutingTable": ["0.0.0.0/0"],
-                    "autoOutboundsInterface": "auto"
+                    "autoOutboundsInterface": "auto",
+                    "autoSystemWfpBlockLeak": ["dns", "misconfigtun"]
                 },
                 "sniffing": {
                     "enabled": true,
@@ -702,28 +786,7 @@ fn build_xray_config(
         ],
         "dns": {
             "queryStrategy": "UseIPv4",
-            "servers": [
-                {
-                    "tag": "dns-local",
-                    "address": "1.1.1.1",
-                    "domains": local_domains.clone(),
-                    "skipFallback": true
-                },
-                {
-                    "tag": "dns-local-fallback",
-                    "address": "8.8.8.8",
-                    "domains": local_domains,
-                    "skipFallback": true
-                },
-                {
-                    "tag": "dns-remote",
-                    "address": "https://1.1.1.1/dns-query"
-                },
-                {
-                    "tag": "dns-remote-fallback",
-                    "address": "https://8.8.8.8/dns-query"
-                }
-            ]
+            "servers": dns_servers
         },
         "outbounds": [
             proxy_outbound,
@@ -740,7 +803,16 @@ fn build_xray_config(
             },
             {
                 "tag": "dns-out",
-                "protocol": "dns"
+                "protocol": "dns",
+                "settings": {
+                    "rules": [
+                        {
+                            "domain": ["domain:local"],
+                            "action": "return",
+                            "rCode": 3
+                        }
+                    ]
+                }
             }
         ],
         "routing": {
@@ -996,7 +1068,7 @@ fn build_singbox_config(
         ],
         "rules": [
             { "process_name": ["sing-box.exe", "xray.exe"], "server": "local-dns" },
-            { "domain_suffix": [".local"], "server": "local-dns" }
+            { "domain_suffix": ["local"], "action": "predefined", "rcode": "NXDOMAIN" }
         ],
         "final": "remote-dns",
         "strategy": "ipv4_only"
@@ -1051,18 +1123,59 @@ fn build_singbox_config(
         "outbound": "direct"
     }));
 
+    // Закрываем обход системного DNS через известные DoT/DoQ/DoH-резолверы (только для tun-in).
+    route_rules.extend([
+        json!({
+            "inbound": ["tun-in"],
+            "port": [853],
+            "outbound": "proxy"
+        }),
+        json!({
+            "inbound": ["tun-in"],
+            "port": [443],
+            "domain_suffix": ["cloudflare-dns.com"],
+            "domain": ["dns.google", "dns.quad9.net", "one.one.one.one"],
+            "outbound": "proxy"
+        }),
+        json!({
+            "inbound": ["tun-in"],
+            "port": [443],
+            "ip_cidr": [
+                "1.1.1.1/32",
+                "1.0.0.1/32",
+                "8.8.8.8/32",
+                "8.8.4.4/32",
+                "9.9.9.9/32",
+                "149.112.112.112/32"
+            ],
+            "outbound": "proxy"
+        }),
+    ]);
+
     // Процессы по правилам пользователя
     let mut proxy_processes = vec![];
     if let Some(rules) = routing_rules {
         if rules.routing_mode == RoutingMode::Rule {
             for p in &rules.processes {
-                proxy_processes.push(p.clone());
+                if !proxy_processes.contains(p) {
+                    proxy_processes.push(p.clone());
+                }
             }
             if rules.geo_rules.iter().any(|r| r == "telegram_combo") {
-                proxy_processes.push("telegram.exe".to_string());
+                for p in ["telegram.exe", "Telegram.exe", "tg.exe", "tdata.exe"] {
+                    let s = p.to_string();
+                    if !proxy_processes.contains(&s) {
+                        proxy_processes.push(s);
+                    }
+                }
             }
             if rules.geo_rules.iter().any(|r| r == "discord_combo") {
-                proxy_processes.push("discord.exe".to_string());
+                for p in ["discord.exe", "Discord.exe", "Update.exe"] {
+                    let s = p.to_string();
+                    if !proxy_processes.contains(&s) {
+                        proxy_processes.push(s);
+                    }
+                }
             }
         }
     }
@@ -1404,10 +1517,7 @@ mod tests {
             let find_server = |tag: &str| servers.iter().find(|s| s["tag"] == tag).unwrap();
             assert_eq!(find_server("dns-probe")["address"], "https://1.1.1.1/dns-query");
             assert_eq!(find_server("dns-probe-fallback")["address"], "https://8.8.8.8/dns-query");
-            assert_eq!(find_server("dns-local")["address"], "1.1.1.1");
-            assert_eq!(find_server("dns-local")["skipFallback"], true);
-            assert_eq!(find_server("dns-local-fallback")["address"], "8.8.8.8");
-            assert_eq!(find_server("dns-local-fallback")["skipFallback"], true);
+            assert!(!servers.iter().any(|s| s["tag"] == "dns-local" || s["tag"] == "dns-local-fallback"));
             assert_eq!(find_server("dns-remote")["address"], "https://1.1.1.1/dns-query");
             assert_eq!(find_server("dns-remote-fallback")["address"], "https://8.8.8.8/dns-query");
 
@@ -1424,11 +1534,10 @@ mod tests {
                         tags.contains(&json!("dns-remote")) && tags.contains(&json!("dns-remote-fallback"))
                     })
             }));
-            assert!(rules_arr.iter().any(|r| {
-                r["outboundTag"] == "direct"
-                    && r["inboundTag"].as_array().is_some_and(|tags| {
-                        tags.contains(&json!("dns-local")) && tags.contains(&json!("dns-local-fallback"))
-                    })
+            assert!(!rules_arr.iter().any(|r| {
+                r["inboundTag"].as_array().is_some_and(|tags| {
+                    tags.contains(&json!("dns-local")) || tags.contains(&json!("dns-local-fallback"))
+                })
             }));
 
             assert!(validate_with_xray(&json_str));
@@ -1631,6 +1740,211 @@ mod tests {
             ?security=reality&sni=www.microsoft.com#NoPbk";
         let result = parse_proxy_url(url, None, app_dir);
         assert!(result.is_err(), "Отсутствие pbk при security=reality должно возвращать ошибку");
+    }
+
+    #[test]
+    fn test_leak_hardening_and_rule_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::russia_pack::ensure_base(dir.path()).unwrap();
+        let rules = RoutingRules {
+            routing_mode: RoutingMode::Rule,
+            domains: vec!["yandex.ru".to_string(), "ozon.ru".to_string()],
+            geo_rules: vec!["russia_pack".to_string()],
+            processes: vec!["custom.exe".to_string()],
+        };
+
+        // Xray (domain server)
+        let xr = build_xray_config(
+            serde_json::json!({"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{"address": "vpn.example.com", "port": 443, "users": [{"id": "550e8400-e29b-41d4-a716-446655440000", "encryption": "none"}]}]}, "streamSettings": {"network": "tcp", "security": "tls"}}),
+            "vpn.example.com",
+            Some(&rules),
+            dir.path(),
+        )
+        .unwrap();
+        let xv: serde_json::Value = serde_json::from_str(&xr).unwrap();
+        assert_eq!(
+            xv["inbounds"][0]["settings"]["autoSystemWfpBlockLeak"],
+            serde_json::json!(["dns", "misconfigtun"])
+        );
+        // .local must not go to dns-local, must return NXDOMAIN in dns-out
+        let local_dns = xv["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["tag"] == "dns-local")
+            .unwrap();
+        assert!(
+            !local_dns["domains"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d == "domain:local")
+        );
+        let dns_out = xv["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "dns-out")
+            .unwrap();
+        assert_eq!(dns_out["settings"]["rules"][0]["domain"][0], "domain:local");
+        assert_eq!(dns_out["settings"]["rules"][0]["action"], "return");
+        assert_eq!(dns_out["settings"]["rules"][0]["rCode"], 3);
+
+        let xrules = xv["routing"]["rules"].as_array().unwrap();
+        let x_dot = xrules
+            .iter()
+            .position(|r| r["port"] == "853" && r["outboundTag"] == "proxy")
+            .expect("xray DoT/DoQ rule missing");
+        let x_doh_dom = xrules
+            .iter()
+            .position(|r| {
+                r["outboundTag"] == "proxy"
+                    && r["domain"]
+                        .as_array()
+                        .is_some_and(|d| d.iter().any(|v| v == "domain:cloudflare-dns.com"))
+            })
+            .expect("xray DoH domain rule missing");
+        let x_doh_ip = xrules
+            .iter()
+            .position(|r| {
+                r["outboundTag"] == "proxy"
+                    && r["port"] == "443"
+                    && r["ip"]
+                        .as_array()
+                        .is_some_and(|ips| ips.iter().any(|v| v == "1.1.1.1/32"))
+            })
+            .expect("xray DoH IP rule missing");
+        let x_user_dom = xrules
+            .iter()
+            .position(|r| {
+                r["outboundTag"] == "proxy"
+                    && r["domain"]
+                        .as_array()
+                        .is_some_and(|d| d.iter().any(|v| v == "domain:yandex.ru"))
+            })
+            .expect("xray user domain rule missing");
+        let x_yandex = xrules
+            .iter()
+            .position(|r| {
+                r["outboundTag"] == "direct"
+                    && r["domain"]
+                        .as_array()
+                        .is_some_and(|d| d.iter().any(|v| v == "yandex"))
+            })
+            .expect("xray yandex direct rule missing");
+        let x_inside = xrules
+            .iter()
+            .position(|r| {
+                r["outboundTag"] == "proxy"
+                    && r["domain"]
+                        .as_array()
+                        .is_some_and(|d| d.iter().any(|v| v == "domain:showip.net"))
+            })
+            .expect("xray inside rule missing");
+        let x_outside = xrules
+            .iter()
+            .position(|r| {
+                r["outboundTag"] == "direct"
+                    && r["domain"]
+                        .as_array()
+                        .is_some_and(|d| d.iter().any(|v| v == "domain:showip.net"))
+            })
+            .expect("xray outside rule missing");
+        assert!(x_dot < x_user_dom && x_doh_dom < x_user_dom && x_doh_ip < x_user_dom);
+        assert!(x_user_dom < x_yandex);
+        assert!(x_user_dom < x_outside);
+        assert!(x_inside < x_outside);
+        assert!(validate_with_xray(&xr));
+
+        // Xray (IP server): dns-local must be omitted
+        let xr_ip = build_xray_config(
+            serde_json::json!({"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{"address": "203.0.113.10", "port": 443, "users": [{"id": "550e8400-e29b-41d4-a716-446655440000", "encryption": "none"}]}]}, "streamSettings": {"network": "tcp", "security": "tls"}}),
+            "203.0.113.10",
+            Some(&rules),
+            dir.path(),
+        )
+        .unwrap();
+        let xvip: serde_json::Value = serde_json::from_str(&xr_ip).unwrap();
+        assert!(
+            !xvip["dns"]["servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["tag"] == "dns-local" || s["tag"] == "dns-local-fallback")
+        );
+        assert!(validate_with_xray(&xr_ip));
+
+        // sing-box
+        let sb = parse_proxy_url(
+            "vless://550e8400-e29b-41d4-a716-446655440000@vpn.example.com:443?type=tcp&security=tls&sni=vpn.example.com#TlsTcp",
+            Some(&rules),
+            dir.path(),
+        )
+        .unwrap();
+        let ProxyConfig::SingBox(sb_cfg) = sb else {
+            panic!("expected sing-box config");
+        };
+        let sv: serde_json::Value = serde_json::from_str(&sb_cfg).unwrap();
+        assert!(
+            sv["dns"]["rules"].as_array().unwrap().iter().any(|r| {
+                r["action"] == "predefined"
+                    && r["rcode"] == "NXDOMAIN"
+                    && r["domain_suffix"] == serde_json::json!(["local"])
+            })
+        );
+        let srules = sv["route"]["rules"].as_array().unwrap();
+        let s_dot = srules
+            .iter()
+            .position(|r| r["port"] == serde_json::json!([853]) && r["outbound"] == "proxy")
+            .expect("sing-box DoT/DoQ rule missing");
+        let s_doh_dom = srules
+            .iter()
+            .position(|r| {
+                r["outbound"] == "proxy"
+                    && r["domain_suffix"] == serde_json::json!(["cloudflare-dns.com"])
+            })
+            .expect("sing-box DoH domain rule missing");
+        let s_doh_ip = srules
+            .iter()
+            .position(|r| {
+                r["outbound"] == "proxy"
+                    && r["port"] == serde_json::json!([443])
+                    && r["ip_cidr"]
+                        .as_array()
+                        .is_some_and(|ips| ips.iter().any(|v| v == "1.1.1.1/32"))
+            })
+            .expect("sing-box DoH IP rule missing");
+        let s_user_dom = srules
+            .iter()
+            .position(|r| {
+                r["outbound"] == "proxy"
+                    && r["domain_suffix"]
+                        .as_array()
+                        .is_some_and(|d| d.iter().any(|v| v == "yandex.ru"))
+            })
+            .expect("sing-box user domain rule missing");
+        let s_yandex = srules
+            .iter()
+            .position(|r| {
+                r["outbound"] == "direct"
+                    && r["domain_keyword"]
+                        .as_array()
+                        .is_some_and(|d| d.iter().any(|v| v == "yandex"))
+            })
+            .expect("sing-box yandex direct rule missing");
+        let s_inside = srules
+            .iter()
+            .position(|r| r["outbound"] == "proxy" && r["rule_set"] == serde_json::json!(["inside-pack"]))
+            .expect("sing-box inside rule missing");
+        let s_outside = srules
+            .iter()
+            .position(|r| r["outbound"] == "direct" && r["rule_set"] == serde_json::json!(["outside-pack"]))
+            .expect("sing-box outside rule missing");
+        assert!(s_dot < s_user_dom && s_doh_dom < s_user_dom && s_doh_ip < s_user_dom);
+        assert!(s_user_dom < s_yandex);
+        assert!(s_user_dom < s_outside);
+        assert!(s_inside < s_outside);
+        assert!(validate_with_singbox(&sb_cfg));
     }
 
     #[test]

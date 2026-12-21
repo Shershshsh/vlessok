@@ -83,6 +83,13 @@ pub fn apply(
     dir: &Path,
 ) -> Result<(RuleSets, &'static str), String> {
     let mut registry = RuleSets::default();
+    let rule_mode = rules.filter(|r| r.routing_mode == RoutingMode::Rule);
+    // Явные пользовательские домены всегда приоритетнее встроенных direct-исключений.
+    if let Some(rules) = rule_mode {
+        if !rules.domains.is_empty() {
+            route.push(json!({"domain_suffix": rules.domains, "outbound": "proxy"}));
+        }
+    }
     route.push(json!({"domain_keyword": ["yandex", "metrika", "yastatic"], "outbound": "direct"}));
     let ads = GeoList::from_rule(ADS)?.unwrap();
     let ads_path = ads.path(dir);
@@ -90,28 +97,17 @@ pub fn apply(
         registry.add(&ads.tag, &ads_path, "binary")?;
         route.push(json!({"rule_set": [&ads.tag], "action": "reject"}));
     }
-    let outside = dir.join("outside.json");
-    if outside.is_file() {
-        registry.add("outside-pack", &outside, "source")?;
-        route.push(json!({"rule_set": ["outside-pack"], "outbound": "direct"}));
-    }
-    let Some(rules) = rules.filter(|r| r.routing_mode == RoutingMode::Rule) else {
+    let Some(rules) = rule_mode else {
+        let outside = dir.join("outside.json");
+        if outside.is_file() {
+            registry.add("outside-pack", &outside, "source")?;
+            route.push(json!({"rule_set": ["outside-pack"], "outbound": "direct"}));
+        }
         return Ok((registry, "proxy"));
     };
-    if !rules.domains.is_empty() {
-        route.push(json!({"domain_suffix": rules.domains, "outbound": "proxy"}));
-    }
     let mut proxy_tags = Vec::new();
+    let mut has_inside = false;
     for rule in &rules.geo_rules {
-        match rule.as_str() {
-            "telegram_combo" => route.push(json!({
-                "process_name": ["telegram.exe", "Telegram.exe", "tg.exe", "tdata.exe"], "outbound": "proxy"
-            })),
-            "discord_combo" => route.push(json!({
-                "process_name": ["discord.exe", "Discord.exe", "Update.exe"], "outbound": "proxy"
-            })),
-            _ => {}
-        }
         let tag = match GeoList::from_rule(rule)? {
             Some(list) if list.path(dir).is_file() => {
                 registry.add(&list.tag, &list.path(dir), "binary")?;
@@ -122,13 +118,23 @@ pub fn apply(
             }
             None if dir.join("inside.json").is_file() => {
                 registry.add("inside-pack", &dir.join("inside.json"), "source")?;
-                "inside-pack".into()
+                has_inside = true;
+                continue;
             }
             _ => continue,
         };
         if !proxy_tags.contains(&tag) {
             proxy_tags.push(tag);
         }
+    }
+    // Активный inside.json ставим выше outside.json, чтобы разрешить пересечения (например, showip.net).
+    if has_inside {
+        route.push(json!({"rule_set": ["inside-pack"], "outbound": "proxy"}));
+    }
+    let outside = dir.join("outside.json");
+    if outside.is_file() {
+        registry.add("outside-pack", &outside, "source")?;
+        route.push(json!({"rule_set": ["outside-pack"], "outbound": "direct"}));
     }
     if !proxy_tags.is_empty() {
         route.push(json!({"rule_set": proxy_tags, "outbound": "proxy"}));

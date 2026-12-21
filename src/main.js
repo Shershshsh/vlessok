@@ -37,7 +37,7 @@ let uacModal;
 let btnRelaunchAdmin;
 let btnCancelModal;
 let connectionInfo;
-let externalIpSpan;
+let connectionModeSpan;
 let serverNameSpan;
 let serverPingSpan;
 let btnRefreshPing;
@@ -377,7 +377,7 @@ function renderSession(status) {
   }
 }
 
-async function showConnectionInfo(url, sessionId) {
+async function showConnectionInfo(url, _sessionId) {
   try {
     const host = extractHostname(url);
     serverNameSpan.textContent = host;
@@ -386,15 +386,10 @@ async function showConnectionInfo(url, sessionId) {
     serverNameSpan.textContent = 'Неизвестно';
     serverNameSpan.title = '';
   }
-  externalIpSpan.textContent = 'Определяем…';
-  doCheckPing(url);
-  let ip = 'Неизвестно';
-  try {
-    ip = await invoke('get_current_external_ip');
-  } catch {
-    // The sample IP may be unavailable.
+  if (connectionModeSpan) {
+    connectionModeSpan.textContent = currentRules.routing_mode === 'global' ? 'Глобально' : 'Правила';
   }
-  if (lastStatus.session_id === sessionId && activeUrl === url) externalIpSpan.textContent = ip;
+  doCheckPing(url);
 }
 
 // ============================================================
@@ -478,6 +473,9 @@ function renderRoutingUI() {
   if (!routingGlobalRadio || !routingRuleRadio || !rulesSection) return;
 
   const isRuleMode = currentRules.routing_mode === 'rule';
+  if (connectionModeSpan) {
+    connectionModeSpan.textContent = isRuleMode ? 'Правила' : 'Глобально';
+  }
   if (isRuleMode) {
     routingRuleRadio.checked = true;
     rulesSection.classList.remove('hidden');
@@ -766,7 +764,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     btnResetNetwork  = getEl('btn-reset-network');
     btnOpenConnections = getEl('btn-open-connections');
     connectionInfo   = getEl('connection-info');
-    externalIpSpan   = getEl('external-ip');
+    connectionModeSpan = getEl('connection-mode');
     serverNameSpan   = getEl('server-name');
     serverPingSpan   = getEl('server-ping');
     btnRefreshPing   = getEl('btn-refresh-ping');
