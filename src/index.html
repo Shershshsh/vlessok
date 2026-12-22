@@ -6,6 +6,9 @@
     <title>vlessok</title>
     <link rel="stylesheet" href="styles.css" />
     <script type="module" src="/main.js" defer></script>
+
+    <link rel="stylesheet" href="theme.css" />
+    <script src="theme.js"></script>
   </head>
 
   <body>
@@ -27,6 +30,10 @@
             <span id="status-text" class="status-text">ОТКЛЮЧЕНО</span>
           </div>
 
+          <button id="btn-theme" class="theme-toggle" type="button" aria-label="Переключить тему" aria-pressed="false" title="Переключить тему">
+            <svg class="theme-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/></svg>
+            <svg class="theme-moon" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M20.5 15.1A8.8 8.8 0 0 1 8.9 3.5a8.8 8.8 0 1 0 11.6 11.6Z"/></svg>
+          </button>
           <div class="window-controls">
             <button id="btn-win-minimize" class="win-btn" type="button" title="Свернуть" aria-label="Свернуть">
               <svg viewBox="0 0 12 12" aria-hidden="true">
@@ -279,7 +286,7 @@
         <!-- Подвал -->
         <footer class="app-footer">
           <div class="footer-meta">
-            <span class="version-text">v1.2.12</span>
+            <span class="version-text">v1.2.13</span>
             <label class="debug-toggle">
               <input type="checkbox" id="checkbox-debug">
               <span>Дебаг-логи</span>
