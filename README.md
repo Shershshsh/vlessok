@@ -54,6 +54,8 @@ npm run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis,msi -- --l
 
 Установщики находятся в `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/{nsis,msi}`. Workflow Windows строит оба пакета и записывает SHA коммита, версии и SHA-256 ресурсов в `release-manifest.json`. Перед выпуском проверьте оба установщика на снимке чистой Windows. [Порядок smoke-тестов](AGENTS.md#проверка-на-windows-vm)
 
+При каждом пуше в `main` [Release](.github/workflows/release.yml) сравнивает версию в `package.json` до и после пуша. Для выпуска обновите версию одновременно в `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` и `src-tauri/Cargo.lock`. После успешных проверок и сборки GitHub создаст тег `v<версия>` на последнем коммите пуша и опубликует оба установщика и манифест. Запуск по тегу `v*` также доступен.
+
 | Ресурс в `src-tauri/binaries` | Проверенная версия Windows amd64 | Источник и условия распространения |
 | --- | --- | --- |
 | `sing-box.exe` | 1.13.21 с QUIC и Clash API | EXE игнорируется Git. Исходники и лицензия GPL опубликованы в upstream. [Релиз](https://github.com/SagerNet/sing-box/releases/tag/v1.13.21) |

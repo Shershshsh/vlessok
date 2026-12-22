@@ -2,15 +2,69 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  version:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.detect.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check version across the entire push
+        id: detect
+        shell: pwsh
+        env:
+          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          if ($version -isnot [string] -or !$version) { throw 'Missing package.json version' }
+          $tag = "v$version"
+          git check-ref-format "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { throw "Invalid release tag: $tag" }
+
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -cne $tag) { throw "Expected tag $tag" }
+          } elseif ($env:BEFORE -notmatch '^0+$') {
+            $previous = git show "$($env:BEFORE):package.json"
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot read package.json before push' }
+            if (($previous | ConvertFrom-Json).version -ceq $version) {
+              Write-Output "Version unchanged ($version), skipping release"
+              return
+            }
+          }
+
+          if (git tag --list $tag) {
+            if (gh release view $tag --json url) {
+              Write-Output "$tag already released"
+              return
+            }
+            if ((git rev-parse "refs/tags/$tag^{commit}") -ne $env:GITHUB_SHA) {
+              throw "$tag already points to another commit"
+            }
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
   release:
+    needs: version
+    if: needs.version.outputs.tag != ''
+    concurrency: release-${{ needs.version.outputs.tag }}
+    permissions:
+      contents: write
     runs-on: windows-2022
+    env:
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -28,8 +82,8 @@ jobs:
         run: |
           ./scripts/check-release.ps1 -Download -Manifest release-manifest.json
           $version = (Get-Content -Raw release-manifest.json | ConvertFrom-Json).app_version
-          if ($env:GITHUB_REF_NAME -ne "v$version") {
-            throw "Tag $($env:GITHUB_REF_NAME) does not match app_version v$version"
+          if ($env:RELEASE_TAG -cne "v$version") {
+            throw "Tag $($env:RELEASE_TAG) does not match app_version v$version"
           }
       - name: Run tests
         shell: pwsh
@@ -47,11 +101,22 @@ jobs:
             throw 'Both an NSIS and an MSI package are required'
           }
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: vlessok ${{ github.ref_name }}
-          generate_release_notes: true
-          files: |
-            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
-            release-manifest.json
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A manual tag may have arrived while the installers were building.
+          ref="refs/tags/$RELEASE_TAG"
+          refs=$(git ls-remote --refs origin "$ref")
+          if [[ -n "$refs" ]]; then
+            git fetch --no-tags origin "$ref"
+            [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$GITHUB_SHA" ]] || {
+              echo "::error::$RELEASE_TAG already points to another commit"
+              exit 1
+            }
+            if gh release view "$RELEASE_TAG" --json url; then exit 0; fi
+          fi
+          bundle=src-tauri/target/x86_64-pc-windows-msvc/release/bundle
+          gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" \
+            --title "vlessok $RELEASE_TAG" --generate-notes \
+            "$bundle"/nsis/*.exe "$bundle"/msi/*.msi release-manifest.json
