@@ -545,10 +545,12 @@ fn powershell(step: &str, script: &str, env: &[(&str, &str)]) -> Result<String, 
     let mut child = command
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .envs(env.iter().copied())
+        // После Ctrl+Break и FreeConsole у GUI может остаться недействительный stdin.
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("{step}: {e}"))?;
+        .map_err(|e| format!("{step}: запуск PowerShell: {e}"))?;
     // PowerShell может заполнить любой из каналов и заблокироваться до завершения.
     let stdout = drain_pipe(child.stdout.take().unwrap());
     let stderr = drain_pipe(child.stderr.take().unwrap());
@@ -622,6 +624,33 @@ mod tests {
             pnp_device_id: Some(r"SWD\WINTUN\{00000000-0000-0000-0000-000000000000}".into()),
         };
         release_tun("vlessok-test-missing", Some(&adapter)).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_after_console_detach() {
+        // Isolate process-wide stdin changes from other parallel tests.
+        const CHILD: &str = "VLESSOK_TEST_DETACHED_STDIN";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "network::tests::powershell_after_console_detach"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            return;
+        }
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Console::{SetStdHandle, STD_INPUT_HANDLE};
+        // FreeConsole can leave a non-null, closed stdin handle in a GUI process.
+        unsafe { SetStdHandle(STD_INPUT_HANDLE, HANDLE(0x7fff_fffc as *mut _)).unwrap() };
+        for _ in 0..2 {
+            assert_eq!(powershell("TUN", "'ok'", &[]).unwrap(), "ok");
+        }
     }
 
     #[cfg(windows)]

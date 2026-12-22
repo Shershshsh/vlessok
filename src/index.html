@@ -286,7 +286,12 @@
         <!-- Подвал -->
         <footer class="app-footer">
           <div class="footer-meta">
-            <span class="version-text">v1.2.13</span>
+            <button type="button" class="btn-text update-btn" id="btn-update" title="Проверить обновления">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M8 2v8m-3-3 3 3 3-3M2 11v2h12v-2"/>
+              </svg>
+              <span class="version-text" aria-live="polite">Обновления</span>
+            </button>
             <label class="debug-toggle">
               <input type="checkbox" id="checkbox-debug">
               <span>Дебаг-логи</span>

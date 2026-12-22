@@ -8,6 +8,7 @@ mod rule_sets;
 pub mod russia_pack;
 mod session;
 mod singbox;
+mod updater;
 mod xray;
 
 use session::{Connections, SessionService, Status};
@@ -24,6 +25,9 @@ struct AppState {
 #[tauri::command]
 fn connect_vless(url: String, replace: bool, state: State<'_, AppState>, service: State<'_, SessionService>) -> Result<(), String> {
     let rules = state.routing_rules.lock().unwrap();
+    if state.closing.load(Ordering::Acquire) {
+        return Err("Приложение завершает работу".into());
+    }
     service.connect(url, rules.clone(), replace)
 }
 
@@ -681,6 +685,8 @@ pub fn run() {
         .manage(app_state)
         // Регистрируем команды
         .invoke_handler(tauri::generate_handler![
+            updater::check_update,
+            updater::install_update,
             connect_vless,
             disconnect,
             session_status,

@@ -733,6 +733,67 @@ function openMassImport(type) {
   }
 }
 
+async function setupUpdates(button) {
+  const label = button.querySelector('.version-text');
+  const installed = await window.__TAURI__.app.getVersion();
+  let available = null;
+  let busy = false;
+
+  function render(status) {
+    button.disabled = busy;
+    button.dataset.available = String(Boolean(available));
+    label.textContent = status || (available ? `Обновить до ${available}` : `v${installed}`);
+    button.title = available
+      ? `Установлена v${installed}. Скачать и установить v${available}`
+      : 'Проверить обновления на GitHub';
+    button.setAttribute('aria-label', status || button.title);
+  }
+
+  async function check(manual) {
+    if (busy) return;
+    busy = true;
+    if (manual) render('Проверка…');
+    try {
+      const version = await invoke('check_update');
+      if (version && version !== available) addLog(`Доступно обновление v${version}. Нажмите «Обновить» внизу окна.`, 'info');
+      if (!version && manual) addLog(`Установлена последняя версия v${installed}.`, 'info');
+      available = version;
+    } catch (error) {
+      if (manual) addLog(`Проверка обновлений · ${error}`, 'error');
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  await listen('update-progress', ({ payload }) => {
+    if (busy && available) render(payload < 100 ? `Загрузка ${payload}%` : 'Проверка файла…');
+  });
+  render();
+  button.addEventListener('click', async () => {
+    if (busy) return;
+    if (!available) return check(true);
+    busy = true;
+    try {
+      const accepted = await dialog.ask(
+        `Скачать и установить vlessok ${available}? После проверки файла VPN отключится, а приложение перезапустится. Профили и правила сохранятся.`,
+        { title: 'Обновление vlessok', type: 'info', okLabel: 'Обновить', cancelLabel: 'Позже' }
+      );
+      if (!accepted) return;
+      render('Загрузка…');
+      await invoke('install_update', { version: available });
+    } catch (error) {
+      available = null;
+      addLog(`Обновление · ${error}`, 'error');
+    } finally {
+      busy = false;
+      render();
+    }
+  });
+  setTimeout(() => check(false), 15000);
+  setInterval(() => check(false), 6 * 60 * 60 * 1000);
+}
+
 // ============================================================
 // Инициализация при загрузке страницы
 // ============================================================
@@ -756,6 +817,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     statusText       = getEl('status-text');
     connectionStateSpan = getEl('connection-state');
     logOutput        = getEl('log-output');
+    setupUpdates(getEl('btn-update')).catch(error => addLog(`Обновления · ${error}`, 'error'));
     btnClearLog      = getEl('btn-clear-log');
     
     uacModal         = getEl('uac-modal');

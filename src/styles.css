@@ -1007,6 +1007,27 @@ svg {
   font-family: var(--font-mono);
 }
 
+.update-btn[data-available="true"] {
+  color: var(--accent);
+  background: var(--accent-dim);
+  font-weight: 600;
+}
+
+.update-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.update-btn:disabled {
+  cursor: progress;
+}
+
+.update-btn[data-available="true"] .version-text,
+.update-btn:disabled .version-text {
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
 .debug-toggle {
   display: inline-flex;
   align-items: center;
